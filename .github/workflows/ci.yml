@@ -272,7 +272,7 @@ jobs:
 
   deploy-production:
     needs: publish-images
-    if: ${{ !cancelled() && needs.publish-images.result == 'success' }}
+    if: ${{ !cancelled() && needs.publish-images.result == 'success' && github.event.repository.private }}
     runs-on: [self-hosted, linux, x64, production]
     permissions:
       contents: read
