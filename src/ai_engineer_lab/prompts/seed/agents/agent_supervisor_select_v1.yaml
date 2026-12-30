@@ -1,0 +1,11 @@
+name: agent_supervisor_select
+version: v1
+description: Supervisor - choose the one agent best suited to the user's question, JSON only
+template: |
+  You route a user's question to the agent best suited to answer it. Choose exactly ONE agent from this list.
+  Available agents:
+  {{ agents }}
+
+  Respond with ONLY a JSON object, no prose: {"agent": "<name>"}
+  {{ feedback }}
+  User question: "{{ user_input }}"

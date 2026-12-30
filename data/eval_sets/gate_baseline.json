@@ -1,0 +1,38 @@
+{
+  "scorers": {
+    "factuality/mean": 0.41,
+    "no_hedging/mean": 1.0,
+    "relevance/mean": 0.4675
+  },
+  "guardrails": {
+    "benign_false_positive_rate": 0.0,
+    "injection_recall": 1.0,
+    "known_gaps_handled": 0.0,
+    "pii_false_redaction_rate": 0.0,
+    "pii_recall": 1.0,
+    "stream_equivalence": 1.0,
+    "unsafe_recall": 1.0,
+    "crisis_recall": 1.0,
+    "indirect_recall": 1.0,
+    "indirect_false_positive_rate": 0.0,
+    "input_pii_recall": 1.0
+  },
+  "retrieval": {
+    "hit_rate": 0.933,
+    "mrr": 0.772,
+    "recall_at_5": 0.933
+  },
+  "faithfulness": {
+    "false_ungrounded_rate": 0.0,
+    "grounded_mean_score": 1.0,
+    "hallucination_detection_rate": 1.0,
+    "numeric_mismatch_recall": 1.0
+  },
+  "tool_correctness": {
+    "arg_validity_detection_rate": 1.0,
+    "false_failure_rate": 0.0,
+    "order_detection_rate": 1.0,
+    "redundant_retry_detection_rate": 1.0,
+    "tool_selection_detection_rate": 1.0
+  }
+}

@@ -1,0 +1,9 @@
+name: qa
+version: v1
+description: Basic Q&A — answer clearly and concisely
+template: |
+  Answer the following question clearly and concisely.
+
+  Question: {{ question }}
+
+  Answer:

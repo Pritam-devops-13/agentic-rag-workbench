@@ -1,0 +1,403 @@
+# APISIX declarative configuration (file-driven standalone mode).
+# The final "#END" line is required: without it APISIX will not load this file.
+#
+# What this gateway does: single public entry point, round-robin across the two
+# API replicas with health checks, SSE-safe proxying, request ids, metrics, and
+# rate/concurrency protection for the expensive LLM routes.
+#
+# What it deliberately does NOT do:
+#   * No authentication plugins. The API's WorkOS middleware is the authority and
+#     treats any non-Bearer Authorization header as a hard 401, so jwt-auth,
+#     openid-connect, basic-auth and similar would break login.
+#   * No proxy-cache or cors plugin. Responses carry per-user data
+#     (Cache-Control: no-store), and no browser calls the API cross-origin.
+#   * No Host rewriting. /auth/login redirects when the Host it sees differs from
+#     AUTH_API_URL, so pass_host stays "pass" or login would redirect forever.
+#
+# The limit-conn caps below were first sized for a single local Ollama box. The models are
+# paid APIs now (Anthropic, OpenAI), and what the caps protect is their per-account rate
+# limits (requests and tokens per minute; output tokens are the tight one). Replicas add API
+# capacity, not model capacity. A cap's real ceiling is conn + burst: requests above conn are
+# delayed (default_conn_delay) and then served, and only those above conn + burst are
+# rejected. Tune from measurements (loadtests/locustfile.py).
+#
+# Rejections (limit-count, limit-conn, limit-req) answer 429 with APISIX's own body
+# {"error_msg": "<rejected_msg>"}: it wraps whatever string it is given. So every
+# rejected_msg below is plain text; a JSON string here would arrive double-encoded.
+# The React API client reads error_msg.
+
+upstreams:
+  - id: api
+    type: roundrobin
+    scheme: http
+    # Forward the client's Host header unchanged (see the note above).
+    pass_host: pass
+    nodes:
+      "api:8001": 1
+      "api-2:8001": 1
+    timeout:
+      connect: 5
+      send: 60
+      read: 60
+    # Idle upstream connections are closed before uvicorn's 75s keep-alive
+    # timeout (set in docker/Dockerfile.agent), so a reused connection is never
+    # one the server is about to drop.
+    keepalive_pool:
+      size: 16
+      idle_timeout: 60
+      requests: 1000
+    checks:
+      # Active: probe /livez on every replica. /livez touches no dependency, so a
+      # slow or absent MLflow can never get both replicas ejected at once.
+      active:
+        type: http
+        http_path: /livez
+        timeout: 2
+        concurrency: 2
+        healthy:
+          interval: 2
+          successes: 2
+          http_statuses:
+            - 200
+        unhealthy:
+          interval: 2
+          http_failures: 2
+          tcp_failures: 2
+          timeouts: 3
+          http_statuses:
+            - 500
+            - 502
+            - 503
+            - 504
+      # Passive: watch real traffic for gateway-level failures only. 500 and 429
+      # are excluded on purpose: one buggy route or an app-level budget 429 must
+      # not eject a healthy replica.
+      passive:
+        type: http
+        healthy:
+          successes: 3
+          http_statuses:
+            - 200
+            - 201
+            - 202
+            - 204
+            - 301
+            - 302
+        unhealthy:
+          http_failures: 3
+          tcp_failures: 3
+          timeouts: 3
+          http_statuses:
+            - 502
+            - 503
+            - 504
+
+# Shared by every route (route-level plugins override same-named ones here).
+plugin_configs:
+  - id: baseline
+    plugins:
+      # Coarse flood backstop per client IP. Locally every Next.js UI user looks
+      # like one IP (the UI calls the API from its server, behind Docker
+      # NAT), so this is only a backstop; the per-session limit-req on each
+      # route is the meaningful per-user control.
+      #
+      # policy "local" counts per gateway node. This stack runs ONE gateway
+      # container, so that is one count. A second node would count separately and
+      # double the allowance: before running more than one, switch this to
+      # policy "redis" (with allow_degradation: true, so a Redis outage skips the
+      # limit instead of failing requests). tests/unit/test_gateway_config.py
+      # fails if the compose file runs more than one gateway while this says local.
+      limit-count:
+        count: 600
+        time_window: 60
+        key_type: var
+        key: remote_addr
+        policy: local
+        rejected_code: 429
+        rejected_msg: "Too many requests from this address. Please slow down."
+      # The API ignores X-User-Id for identity; remove it anyway so a spoofed
+      # value never reaches application code or logs.
+      proxy-rewrite:
+        headers:
+          remove:
+            - X-User-Id
+
+global_rules:
+  - id: observability
+    plugins:
+      # Issues X-Request-Id when the client sent none and keeps one it did send.
+      # The API accepts only well-formed ids (src/ai_engineer_lab/api/middleware.py) and replaces any
+      # other value. It, not the gateway, echoes the id in the response: if the
+      # gateway echoed it too, a hostile client-supplied value would be reflected
+      # back even though the app logged a different, sanitized one.
+      request-id:
+        header_name: X-Request-Id
+        include_in_response: false
+        algorithm: uuid
+      prometheus:
+        prefer_name: true
+
+routes:
+  # The liveness probe is for health checks (which reach the replicas directly),
+  # not for the public. 404 here keeps it off the public surface.
+  - id: livez-blocked
+    name: livez-blocked
+    uri: /livez
+    priority: 100
+    plugins:
+      fault-injection:
+        abort:
+          http_status: 404
+          body: '{"detail":"Not found."}'
+
+  # The replicas serve Prometheus metrics at /metrics without authentication
+  # (Prometheus scrapes them directly on the Compose network). Without this
+  # route the catch-all below would proxy it to the public.
+  - id: metrics-blocked
+    name: metrics-blocked
+    uri: /metrics
+    priority: 100
+    plugins:
+      fault-injection:
+        abort:
+          http_status: 404
+          body: '{"detail":"Not found."}'
+
+  # SSE chat. Response buffering is off so tokens reach the client as they are
+  # generated; the 180s read timeout is the idle gap allowed between chunks
+  # (the API sends a ping every 15s once streaming has started, but the first
+  # token of a cold model can take a while). /chat/agent/stream sends an agent's
+  # steps the same way (a step can take a while, as a first token can).
+  - id: chat-stream
+    name: chat-stream
+    uris:
+      - /chat
+      - /chat/agent/stream
+    methods:
+      - POST
+    priority: 50
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 60
+      read: 180
+    plugins:
+      proxy-buffering:
+        disable_proxy_buffering: true
+      client-control:
+        max_body_size: 1048576
+      # Global cap on concurrent chats across all users: protects the model providers'
+      # rate limits (the real ceiling is conn + burst, see the top of this file). It is one
+      # bucket for everyone, so by itself one person could hold every slot; the API
+      # caps how many model requests one person may have running (USER_MAX_CONCURRENT_
+      # REQUESTS, src/ai_engineer_lab/api/rate_limit.py), and a test keeps that
+      # number below the caps here.
+      limit-conn:
+        conn: 4
+        burst: 4
+        default_conn_delay: 1
+        key_type: var
+        key: server_addr
+        rejected_code: 429
+        rejected_msg: "The model is busy. Please retry shortly."
+      # Per session or per Bearer token; one of the two is empty on any request,
+      # so the combined key is per user. Only the session cookie (app_session)
+      # counts, never the whole Cookie header: keyed on the whole header, a caller
+      # who adds or changes any other cookie would get a fresh bucket every time.
+      # Unauthenticated callers share one bucket. The Authorization header is still
+      # taken as sent, so a bearer token can be re-spelled (case, spacing) into a
+      # new bucket; the API's own per-user budget and concurrency cap are what
+      # hold there, this is the coarse layer in front of them.
+      limit-req:
+        rate: 1
+        burst: 3
+        key_type: var_combination
+        key: "$cookie_app_session $http_authorization"
+        rejected_code: 429
+        rejected_msg: "Too many requests. Please slow down."
+
+  # Blocking LLM calls (no streaming). /chat/agent runs a routing call plus agent
+  # calls; /rag/query retrieves and generates; /prompt-lab/run is one model call.
+  # Blocking RAG workflows can take up to 180s.
+  - id: llm-blocking
+    name: llm-blocking
+    uris:
+      - /chat/agent
+      - /rag/query
+      - /prompt-lab/run
+    methods:
+      - POST
+    priority: 50
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 60
+      read: 200
+    plugins:
+      client-control:
+        max_body_size: 1048576
+      limit-conn:
+        conn: 3
+        burst: 3
+        default_conn_delay: 1
+        key_type: var
+        key: server_addr
+        rejected_code: 429
+        rejected_msg: "The model is busy. Please retry shortly."
+      limit-req:
+        rate: 1
+        burst: 3
+        key_type: var_combination
+        key: "$cookie_app_session $http_authorization"
+        rejected_code: 429
+        rejected_msg: "Too many requests. Please slow down."
+
+  # Judge results are streamed as JSON lines. The app sends neither an
+  # anti-buffering header nor keep-alive pings for this route, so the gateway
+  # must turn buffering off itself.
+  - id: eval-judge-stream
+    name: eval-judge-stream
+    uri: /eval/judge/stream
+    methods:
+      - POST
+    priority: 50
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 60
+      read: 600
+    plugins:
+      proxy-buffering:
+        disable_proxy_buffering: true
+      client-control:
+        max_body_size: 8388608
+      limit-conn:
+        conn: 1
+        burst: 1
+        default_conn_delay: 1
+        key_type: var
+        key: server_addr
+        rejected_code: 429
+        rejected_msg: "An evaluation is already running. Please retry shortly."
+
+  # Other evaluation endpoints: admin-only in the app, long-running, heavy.
+  - id: eval
+    name: eval
+    uri: /eval/*
+    methods:
+      - POST
+    priority: 40
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 60
+      read: 600
+    plugins:
+      client-control:
+        max_body_size: 8388608
+      limit-conn:
+        conn: 1
+        burst: 2
+        default_conn_delay: 1
+        key_type: var
+        key: server_addr
+        rejected_code: 429
+        rejected_msg: "An evaluation is already running. Please retry shortly."
+      limit-req:
+        rate: 1
+        burst: 3
+        key_type: var_combination
+        key: "$cookie_app_session $http_authorization"
+        rejected_code: 429
+        rejected_msg: "Too many requests. Please slow down."
+
+  # Document upload. The app allows 20 MiB (RAG_MAX_FILE_BYTES = 20971520) and
+  # returns the precise 413; the gateway limit sits just above so multipart
+  # overhead never trips it first.
+  - id: rag-upload
+    name: rag-upload
+    uri: /rag/documents
+    methods:
+      - POST
+    priority: 50
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 120
+      read: 150
+    plugins:
+      client-control:
+        max_body_size: 23068672
+      limit-req:
+        rate: 1
+        burst: 2
+        key_type: var_combination
+        key: "$cookie_app_session $http_authorization"
+        rejected_code: 429
+        rejected_msg: "Too many uploads. Please slow down."
+
+  # Login flow. Only the coarse per-IP limit applies (from baseline): login
+  # callers are unauthenticated and would otherwise all share one per-session
+  # bucket.
+  - id: auth
+    name: auth
+    uris:
+      - /auth/*
+      - /
+    priority: 30
+    upstream_id: api
+    plugin_config_id: baseline
+    plugins:
+      client-control:
+        max_body_size: 1048576
+
+  # Diagnostics, used by the Agent Console. Cheap to call but it reaches MLflow,
+  # so keep it modest.
+  - id: health
+    name: health
+    uri: /health
+    methods:
+      - GET
+    priority: 30
+    upstream_id: api
+    plugin_config_id: baseline
+    plugins:
+      client-control:
+        max_body_size: 1048576
+      limit-req:
+        rate: 2
+        burst: 4
+        key_type: var
+        key: remote_addr
+        rejected_code: 429
+        rejected_msg: "Too many requests. Please slow down."
+
+  # Everything else (HITL, budget, SLO, document list/delete, docs): standard
+  # round-robin. New API routes inherit these limits automatically, while the
+  # API's own authorization still decides who may do what.
+  - id: default
+    name: default
+    uri: /*
+    priority: 0
+    upstream_id: api
+    plugin_config_id: baseline
+    timeout:
+      connect: 5
+      send: 60
+      read: 120
+    plugins:
+      client-control:
+        max_body_size: 1048576
+      limit-req:
+        rate: 5
+        burst: 10
+        key_type: var_combination
+        key: "$cookie_app_session $http_authorization"
+        rejected_code: 429
+        rejected_msg: "Too many requests. Please slow down."
+#END

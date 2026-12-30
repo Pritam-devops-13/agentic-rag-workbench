@@ -1,0 +1,10 @@
+# The inbox watcher (docker/docker-compose.folder-watch.yml).
+#
+# Mounted by docker/docker-compose.folder-watch-monitoring.yml only, so a stack without the watcher has no target that
+# could be reported down. Unlike the relay and the workers it is a single process, so it is scraped at a fixed
+# address: a stopped container then shows as `up == 0` and ScrapeTargetDown names it, instead of vanishing.
+scrape_configs:
+  - job_name: folder-watcher
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["folder-watcher:9466"]

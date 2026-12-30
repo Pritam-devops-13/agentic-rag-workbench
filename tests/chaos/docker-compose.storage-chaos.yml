@@ -1,0 +1,6 @@
+# For failure-injection runs only: publish SeaweedFS's S3 port on loopback so the tests can look inside the store
+# (the real overlay publishes nothing).
+services:
+  seaweedfs:
+    ports:
+      - "127.0.0.1:${CHAOS_SEAWEEDFS_PORT:-28333}:8333"

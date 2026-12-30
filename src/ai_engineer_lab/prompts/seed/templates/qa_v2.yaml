@@ -1,0 +1,18 @@
+name: qa
+version: v2
+description: Q&A with optional audience targeting and example answers
+template: |
+  Answer the following question clearly and concisely.
+  {% if audience %}
+  Write for a {{ audience }} audience.
+  {% endif %}
+  {% if examples %}
+  Here are some example answers for style reference:
+  {% for ex in examples %}
+  - {{ ex }}
+  {% endfor %}
+  {% endif %}
+
+  Question: {{ question }}
+
+  Answer:

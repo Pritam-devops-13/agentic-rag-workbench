@@ -1,0 +1,8 @@
+name: agent_answer
+version: v1
+description: Agent answer stage, no tool was used - answer concisely as structured JSON
+template: |
+  Answer the user's question concisely.
+  Respond with ONLY JSON: {"answer": "<answer>", "confidence": "low"|"medium"|"high"}{{ feedback }}
+
+  Question: "{{ user_input }}"

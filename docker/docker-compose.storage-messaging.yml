@@ -1,0 +1,28 @@
+# Connects the storage overlay to the messaging overlay: the ingestion workers keep originals too.
+# Use it only together with both:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.messaging.yml \
+#     -f docker/docker-compose.storage.yml -f docker/docker-compose.storage-messaging.yml --env-file .env up -d
+#
+# Without it, a document uploaded with `Prefer: respond-async` is versioned and searchable but its original is not
+# kept. (The evaluation worker never handles documents, so it is not changed.)
+
+x-storage-client-environment: &storage-client-environment
+  DOCUMENT_STORAGE_ENABLED: "true"
+  DOCUMENT_STORAGE_ENDPOINT: http://seaweedfs:8333
+  DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-documents}
+  DOCUMENT_STORAGE_ACCESS_KEY: ${DOCUMENT_STORAGE_ACCESS_KEY:?Set DOCUMENT_STORAGE_ACCESS_KEY in .env}
+  DOCUMENT_STORAGE_SECRET_KEY: ${DOCUMENT_STORAGE_SECRET_KEY:?Set DOCUMENT_STORAGE_SECRET_KEY in .env}
+
+services:
+  worker-interactive:
+    environment: *storage-client-environment
+    depends_on:
+      storage-setup:
+        condition: service_completed_successfully
+
+  worker-batch:
+    environment: *storage-client-environment
+    depends_on:
+      storage-setup:
+        condition: service_completed_successfully

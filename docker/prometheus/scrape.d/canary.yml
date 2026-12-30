@@ -1,0 +1,17 @@
+# The canary API replica (docker/docker-compose.canary.yml).
+#
+# Mounted by docker/docker-compose.canary-monitoring.yml only, so a stack without a canary has no target that could be
+# reported down. The canary is found by DNS: when it is stopped it simply disappears (a canary is meant to come and go),
+# and the CanaryErrorRateHigh alert is written for traffic, not for presence.
+scrape_configs:
+  - job_name: api-canary
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["api-canary"]
+        type: A
+        port: 8001
+    relabel_configs:
+      # The same label the stable replicas carry (docker/prometheus/prometheus.yml), so dashboards and rules that
+      # select on `replica` see it.
+      - target_label: replica
+        replacement: api-canary

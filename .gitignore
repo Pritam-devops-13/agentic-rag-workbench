@@ -1,0 +1,118 @@
+# Secrets and local overrides (keep the template and test fixture)
+.env
+.env.*
+!.env.example
+*.env.local
+.envrc.local
+compose.override.yaml
+*.pem
+*.key
+# Python environments and generated packaging
+.venv/
+venv/
+/mlflow/
+__pycache__/
+*.py[cod]
+*.egg-info/
+/dist/
+/build/
+frontend/node_modules/
+frontend/.next/
+frontend/coverage/
+frontend/.env.local
+*.tsbuildinfo
+# Editors and OS files
+.vscode/
+.idea/
+.claude/
+.DS_Store
+Thumbs.db
+*~
+~$*
+*.bkp
+# Quality tooling output
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+# Local state, databases, models and logs
+*.log
+*.tmp
+*.bak
+*.dump
+*.sql.gz
+/*.sql
+*.db
+*.db-shm
+*.db-wal
+mlruns/
+mlartifacts/
+.ollama/
+*.gguf
+*.safetensors
+.cache/
+/local/
+# Local datasets and report outputs; reproducibility fixtures stay tracked
+data/rag_docs/*
+!data/rag_docs/.gitkeep
+/reports/
+.release/
+# docker/apisix/apisix.canary.yaml
+# Accidental empty shell-redirection artifact retained locally
+/=69*
+
+# Retired tutorial, demo, and legacy application artifacts
+# /apps/
+# /experiments/
+# /scripts/legacy/
+# /scripts/cache_prompt_playground.py
+# /scripts/cost_optimization_audit.py
+# /scripts/log_run_to_postgres.py
+# /scripts/run_mlflow_server.py
+# /scripts/run_prompt.py
+# /scripts/smoke_test.py
+# /scripts/verify_day41_cache.py
+# /scripts/verify_day42_hybrid_search.py
+# /docs/history/
+# /docs/demos/
+# /docs/AUDIT.md
+# /docs/MIGRATION.md
+# /docs/REPOSITORY_TREE.md
+# /docs/VALIDATION.md
+# /docs/architecture/day*.drawio
+# /docs/architecture/langgraph_crux.drawio
+# /src/ai_engineer_lab/graphs/basic_agent.py
+# /src/ai_engineer_lab/graphs/command_agent.py
+# /src/ai_engineer_lab/graphs/structured_agent.py
+# /src/ai_engineer_lab/graphs/self_correcting_agent.py
+# /src/ai_engineer_lab/graphs/memory_agent.py
+# /src/ai_engineer_lab/graphs/context_manager.py
+# /src/ai_engineer_lab/authentication/streamlit.py
+# /src/ai_engineer_lab/clients/fallback.py
+# /src/ai_engineer_lab/clients/ollama.py
+# /src/ai_engineer_lab/clients/resilience.py
+# /src/ai_engineer_lab/clients/retry_policy.py
+# /src/ai_engineer_lab/llm/
+# /src/ai_engineer_lab/services/prompt_runner.py
+# /src/ai_engineer_lab/tracking/langgraph_tracing.py
+# /src/ai_engineer_lab/tracking/run_metadata.py
+# /src/ai_engineer_lab/prompts/persona_*.yaml
+# /src/ai_engineer_lab/prompts/qa.yaml
+# /tests/unit/test_agent_console_history.py
+# /tests/unit/test_cache_benchmark.py
+# /tests/unit/test_chunking_comparison.py
+# /tests/unit/test_cost_optimization_audit.py
+# /tests/unit/test_context_manager.py
+# /tests/unit/test_context_window_benchmark.py
+# /tests/unit/test_fallback.py
+# /tests/unit/test_jobs_panel.py
+# /tests/unit/test_memory_agent_context_integration.py
+# /tests/unit/test_prompt_ab.py
+# /tests/unit/test_prompts.py
+# /tests/unit/test_resilience.py
+# /tests/unit/test_retry_policy.py
+# /tests/unit/test_time_travel_debug.py
+# docs/

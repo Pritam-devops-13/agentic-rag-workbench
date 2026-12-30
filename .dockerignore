@@ -1,0 +1,26 @@
+# Allowlist: credentials, backups and local environments never enter the build context.
+**
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+!src/ai_engineer_lab/
+!src/ai_engineer_lab/**
+!scripts/
+!scripts/*.py
+!data/
+!data/processed/
+!data/processed/*.jsonl
+!data/eval_sets/
+!data/eval_sets/*.json
+!docker/
+!docker/Dockerfile.agent
+!docker/Dockerfile.mlflow
+!docker/mlflow_entrypoint.py
+!frontend/
+!frontend/**
+frontend/node_modules/
+frontend/.next/
+frontend/*.tsbuildinfo
+**/__pycache__/
+**/*.py[cod]

@@ -1,0 +1,316 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect affected areas
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            backend:
+              - 'scripts/**'
+              - 'src/**'
+              - 'data/processed/**'
+              - 'pyproject.toml'
+              - 'requirements.txt'
+              - 'uv.lock'
+              - '.env.example'
+              - 'compose.yaml'
+              - 'docker/**'
+              - '.github/workflows/ci.yml'
+            frontend:
+              - 'frontend/**'
+              # API, authentication, and runtime configuration can change the browser/server contract.
+              - 'src/ai_engineer_lab/api/**'
+              - 'src/ai_engineer_lab/authentication/**'
+              - 'src/ai_engineer_lab/core/config.py'
+              - '.env.example'
+              - 'compose.yaml'
+              - 'docker/**'
+              - '.github/workflows/ci.yml'
+
+  backend:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.9"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Python correctness lint
+        run: uv run ruff check scripts src --select F
+
+      - name: Compile Python modules
+        run: uv run python -m compileall -q scripts src
+
+      # - name: Run Python unit tests
+      #   run: uv run pytest tests/unit -m "not integration and not llm"
+
+      - name: Validate Docker Compose
+        run: |
+          cp .env.example .env
+          uv run python scripts/configure_local.py
+          AUTH_ENABLED=false docker compose config -q
+
+          export GRAFANA_ADMIN_PASSWORD=ci-only
+          export RABBITMQ_ADMIN_PASSWORD=ci-only
+          export RABBITMQ_RELAY_PASSWORD=ci-only
+          export RABBITMQ_WORKER_PASSWORD=ci-only
+          export SEAWEEDFS_ADMIN_ACCESS_KEY=ci-only
+          export SEAWEEDFS_ADMIN_SECRET_KEY=ci-only
+          export DOCUMENT_STORAGE_ACCESS_KEY=ci-only
+          export DOCUMENT_STORAGE_SECRET_KEY=ci-only
+          export IMAGE_PREFIX=ghcr.io/example/mlflow-langgraph
+          export IMAGE_TAG=0123456789abcdef0123456789abcdef01234567
+          docker compose \
+            -f docker/docker-compose.mlflow.yml \
+            -f docker/docker-compose.monitoring.yml \
+            -f docker/docker-compose.messaging.yml \
+            -f docker/docker-compose.messaging-monitoring.yml \
+            -f docker/docker-compose.storage.yml \
+            -f docker/docker-compose.storage-messaging.yml \
+            -f docker/docker-compose.folder-watch.yml \
+            -f docker/docker-compose.folder-watch-monitoring.yml \
+            -f docker/docker-compose.production.yml \
+            --env-file .env config --quiet
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Production build
+        run: npm run build
+
+  eval-gate:
+    uses: ./.github/workflows/eval.yml
+
+  ci-gate:
+    needs: [changes, backend, frontend, eval-gate]
+    if: always()
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate CI results
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          BACKEND: ${{ needs.backend.result }}
+          FRONTEND: ${{ needs.frontend.result }}
+          BACKEND_REQUIRED: ${{ needs.changes.outputs.backend }}
+          FRONTEND_REQUIRED: ${{ needs.changes.outputs.frontend }}
+        run: |
+          test "$CHANGES" = "success" || exit 1
+
+          if [ "$BACKEND_REQUIRED" = "true" ]; then
+            test "$BACKEND" = "success" || exit 1
+          fi
+
+          if [ "$FRONTEND_REQUIRED" = "true" ]; then
+            test "$FRONTEND" = "success" || exit 1
+          fi
+
+          test "${{ needs.eval-gate.result }}" = "success" || exit 1
+
+  security:
+    needs: ci-gate
+    if: ${{ !cancelled() && needs.ci-gate.result == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan source, dependencies, secrets, and configuration
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          skip-files: data/eval_sets/guardrails_baseline.json
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  publish-images:
+    needs: security
+    if: ${{ !cancelled() && needs.security.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: api
+            dockerfile: docker/Dockerfile.agent
+            build_args: ""
+          - component: mlflow
+            dockerfile: docker/Dockerfile.mlflow
+            build_args: MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.17.0
+          - component: frontend
+            dockerfile: frontend/Dockerfile
+            build_args: |
+              API_BASE_URL=http://apisix:9080
+              NEXT_PUBLIC_SUPPORT_URL=${{ vars.SUPPORT_URL }}
+              NEXT_PUBLIC_PRIVACY_URL=${{ vars.PRIVACY_URL }}
+              NEXT_PUBLIC_TERMS_URL=${{ vars.TERMS_URL }}
+              NEXT_PUBLIC_STATUS_URL=${{ vars.STATUS_URL }}
+              NEXT_PUBLIC_MLFLOW_URL=${{ vars.MLFLOW_CONSOLE_URL }}
+              NEXT_PUBLIC_GRAFANA_URL=${{ vars.GRAFANA_CONSOLE_URL }}
+              NEXT_PUBLIC_ALERTMANAGER_URL=${{ vars.ALERTMANAGER_CONSOLE_URL }}
+              NEXT_PUBLIC_RABBITMQ_URL=${{ vars.RABBITMQ_CONSOLE_URL }}
+              NEXT_PUBLIC_SEAWEEDFS_URL=${{ vars.SEAWEEDFS_CONSOLE_URL }}
+              NEXT_PUBLIC_SENTRY_DSN=${{ vars.NEXT_PUBLIC_SENTRY_DSN }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase image name
+        id: image
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repository="${GITHUB_REPOSITORY#*/}"
+          repository="${repository,,}"
+          echo "name=ghcr.io/$owner/$repository-$COMPONENT" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and publish immutable image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.image.outputs.name }}:${{ github.sha }}
+          build-args: ${{ matrix.build_args }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+          provenance: true
+          sbom: true
+
+      - name: Scan published image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.77.0
+          image-ref: ${{ steps.image.outputs.name }}:${{ github.sha }}
+          scanners: vuln
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  deploy-production:
+    needs: publish-images
+    if: ${{ !cancelled() && needs.publish-images.result == 'success' }}
+    runs-on: [self-hosted, linux, x64, production]
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: production-deployment
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sign in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare protected production environment
+        env:
+          PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
+        run: |
+          umask 077
+          printf '%s\n' "$PRODUCTION_ENV" > .env.production
+
+      - name: Deploy exact commit and automatically roll back on failure
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+          DEPLOY_ENV_FILE: .env.production
+          COMPOSE_PROJECT_NAME: ai-engineer-mlflow
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repository="${GITHUB_REPOSITORY#*/}"
+          repository="${repository,,}"
+          export IMAGE_PREFIX="ghcr.io/$owner/$repository"
+          scripts/deploy_ghcr.sh
+
+      - name: Remove materialized production secrets
+        if: always()
+        run: rm -f .env.production

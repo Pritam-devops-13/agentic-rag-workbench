@@ -1,0 +1,47 @@
+name: strix-penetration-test
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strix-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-scan:
+    # Opt-in only: `.env` is gitignored and never present on GitHub Actions runners,
+    # so enable via the repository variable `STRIX_ENABLED=true`
+    # (Settings -> Secrets and variables -> Actions -> Variables).
+    # Fork PRs are skipped because repository secrets are not exposed to them.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.STRIX_ENABLED == 'true' && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate Strix configuration
+        env:
+          STRIX_LLM: ${{ secrets.STRIX_LLM }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: |
+          : "${STRIX_LLM:?Set STRIX_LLM in GitHub Actions secrets}"
+          : "${LLM_API_KEY:?Set LLM_API_KEY in GitHub Actions secrets}"
+
+      - name: Install Strix
+        run: curl -sSL https://strix.ai/install | bash
+
+      - name: Run Strix
+        env:
+          STRIX_LLM: ${{ secrets.STRIX_LLM }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+        run: strix -n -t ./ --scan-mode quick

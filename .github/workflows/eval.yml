@@ -1,0 +1,91 @@
+name: Evaluation Quality Gate
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+
+    # A throwaway PostgreSQL with pgvector for the retrieval suite. The credentials only exist for this job.
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.6-pg16-bookworm
+        env:
+          POSTGRES_USER: gate
+          POSTGRES_PASSWORD: gate-only-password
+          POSTGRES_DB: gate
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gate -d gate"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.9"
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Test prompt drift evaluation, promotion and dataset sync
+        run: uv run pytest --no-cov tests/unit/test_prompt_drift.py tests/unit/test_prompt_admin.py tests/unit/test_prompt_seeding.py tests/unit/test_mlflow_eval_datasets.py tests/unit/test_bootstrap.py
+
+      # Five suites, no live model: scoring code, guardrails, retrieval, RAG faithfulness, and agent
+      # tool-call correctness. A suite that cannot run fails the gate. See docs/quality_gate.md; to accept
+      # better numbers, run `python scripts/quality_gate.py --update-baseline` and commit gate_baseline.json.
+      - name: Run the quality gate
+        env:
+          GATE_POSTGRES_DSN: postgresql://gate:gate-only-password@localhost:5432/gate
+        run: uv run python scripts/quality_gate.py --require-all
+
+      - name: Publish quality gate report to platform console
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          CI_GATE_INGEST_URL: ${{ secrets.CI_GATE_INGEST_URL }}
+          CI_GATE_INGEST_TOKEN: ${{ secrets.CI_GATE_INGEST_TOKEN }}
+        run: |
+          if [ -z "${CI_GATE_INGEST_URL}" ] || [ -z "${CI_GATE_INGEST_TOKEN}" ]; then
+            echo "::notice::Skipping CI gate publish (CI_GATE_INGEST_URL or CI_GATE_INGEST_TOKEN not set)."
+            exit 0
+          fi
+          case "${CI_GATE_INGEST_URL}" in
+            https://*|http://127.0.0.1*|http://localhost*) ;;
+            *) echo "::error::CI_GATE_INGEST_URL must use https://"; exit 1 ;;
+          esac
+          uv run python -c '
+          import json, os
+          from pathlib import Path
+          suites = json.loads(Path("reports/quality_gate.json").read_text(encoding="utf-8"))
+          payload = {
+              "git_sha": os.environ["GITHUB_SHA"],
+              "branch": os.environ["GITHUB_REF_NAME"],
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "suites": suites,
+          }
+          Path("reports/ci_gate_payload.json").write_text(json.dumps(payload), encoding="utf-8")
+          '
+          curl --fail-with-body -sS --max-time 30 \
+            -X POST "${CI_GATE_INGEST_URL}" \
+            -H "Authorization: Bearer ${CI_GATE_INGEST_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data-binary @reports/ci_gate_payload.json
+
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quality-gate-report
+          path: |
+            reports/quality_gate.md
+            reports/quality_gate.json
+          if-no-files-found: ignore

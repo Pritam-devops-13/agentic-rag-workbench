@@ -1,0 +1,13 @@
+# Connects the canary to the monitoring overlay: Prometheus scrapes it as the replica `api-canary`, so the API
+# dashboards (they select by replica) and the CanaryErrorRateHigh alert can compare it with the stable replicas.
+# Use it only together with both overlays:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.monitoring.yml \
+#     -f docker/docker-compose.canary.yml -f docker/docker-compose.canary-monitoring.yml --env-file .env up -d
+#
+# `python scripts/release.py canary start` adds it by itself when the monitoring overlay is running. Without this file
+# Prometheus does not know the canary exists.
+services:
+  prometheus:
+    volumes:
+      - ./prometheus/scrape.d/canary.yml:/etc/prometheus/scrape.d/canary.yml:ro

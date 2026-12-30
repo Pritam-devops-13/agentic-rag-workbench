@@ -1,0 +1,9 @@
+name: agent_answer_tool
+version: v1
+description: Agent answer stage, a tool ran - answer from the tool result as structured JSON
+template: |
+  Use the tool result to answer the user's question in one concise sentence. If the tool result does not contain the answer, ignore it, answer from your own knowledge and say the tool had no result.
+  Respond with ONLY JSON: {"answer": "<answer>", "confidence": "low"|"medium"|"high"}{{ feedback }}
+
+  Question: "{{ user_input }}"
+  Tool result: {{ tool_result }}

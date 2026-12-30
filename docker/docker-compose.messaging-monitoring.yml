@@ -1,0 +1,15 @@
+# Connects the monitoring overlay to the messaging overlay: Prometheus scrapes the broker, the relay and the
+# workers. It only makes sense with both, so pass all four files:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.monitoring.yml \
+#     -f docker/docker-compose.messaging.yml -f docker/docker-compose.messaging-monitoring.yml \
+#     --env-file .env up -d --build
+#
+# Without this file Prometheus does not know the jobs services exist (and, equally, never reports them as
+# down on a stack that does not run them). The alert rules and the "Background jobs" dashboard are always
+# loaded; they stay quiet and empty until these metrics exist.
+
+services:
+  prometheus:
+    volumes:
+      - ./prometheus/scrape.d/messaging.yml:/etc/prometheus/scrape.d/messaging.yml:ro

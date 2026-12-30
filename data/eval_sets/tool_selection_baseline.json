@@ -1,0 +1,8 @@
+[
+  {"question": "What is 42 times 17?", "expected_tool": "calculator"},
+  {"question": "What is 365 divided by 7?", "expected_tool": "calculator"},
+  {"question": "What is today's date?", "expected_tool": "date"},
+  {"question": "What is MLflow?", "expected_tool": "lookup"},
+  {"question": "What is LangGraph?", "expected_tool": "lookup"},
+  {"question": "Tell me a joke about cats.", "expected_tool": "none"}
+]

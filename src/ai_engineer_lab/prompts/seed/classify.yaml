@@ -1,0 +1,8 @@
+name: classify
+description: Classify text into one of the provided categories
+template: |
+  Classify the following text into exactly one of these categories: {categories}.
+
+  Text: {text}
+
+  Category:

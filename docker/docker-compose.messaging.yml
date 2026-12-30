@@ -1,0 +1,301 @@
+# Messaging overlay: RabbitMQ and the services that run background jobs (document ingestion, evaluation).
+#
+# It is merged onto the main stack and joins its network, so always pass both files:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.messaging.yml \
+#     --env-file .env up -d --build
+#
+# (add -f docker/docker-compose.monitoring.yml as well to scrape and alert on it)
+#
+# What it adds:
+#   api, api-2          (existing) switched to offer the /jobs routes and asynchronous uploads
+#   rabbitmq            the broker. Management UI on 127.0.0.1 only; AMQP is reachable inside the network only
+#   broker-setup        one-shot: virtual host, least-privilege users, policies (scripts/broker_setup.py)
+#   job-relay           outbox -> broker, dead letters -> PostgreSQL, and recovery of stuck jobs
+#   worker-interactive  small documents (queue q.ingest.fast)
+#   worker-batch        large documents (queue q.ingest.bulk)
+#   worker-eval         evaluation (queue q.eval.judge), one job at a time
+#
+# PostgreSQL stays the system of record; RabbitMQ only wakes workers up (docs/async_jobs.md). If the broker is
+# down the API still accepts jobs: they wait in the database until it is back.
+#
+# Passwords are required, with no defaults. Generate each with:  openssl rand -hex 24
+
+# One definition for the three worker services. They differ in queues, concurrency and memory only.
+x-worker-environment: &worker-environment
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+  POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  RABBITMQ_HOST: rabbitmq
+  RABBITMQ_PORT: "5672"
+  RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/ai-lab}
+  RABBITMQ_USER: worker
+  RABBITMQ_PASSWORD: ${RABBITMQ_WORKER_PASSWORD:?Set RABBITMQ_WORKER_PASSWORD in .env}
+  # Handlers call MLflow and the model gateway exactly as the API does.
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  MLFLOW_ENABLE_ASYNC_TRACE_LOGGING: "false"
+  LLM_BASE_URL: http://mlflow:5000/gateway/mlflow/v1
+  LLM_API_KEY: ${LLM_API_KEY:-mlflow-gateway}
+  # Blank (unset) means: follow LLM_GATEWAY_ENDPOINTS, else the one local Ollama endpoint (core/config.py).
+  LLM_MODEL: ${LLM_MODEL:-}
+  LLM_ENDPOINTS: '${LLM_ENDPOINTS:-}'
+  LLM_GATEWAY_ENDPOINTS: '${LLM_GATEWAY_ENDPOINTS:-[]}'
+  LLM_GATEWAY_WORKSPACE: ${LLM_GATEWAY_WORKSPACE:-default}
+  LLM_GATEWAY_TRACING: ${LLM_GATEWAY_TRACING:-}
+  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-180}
+  LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
+  LLM_BREAKER_FAILURES: ${LLM_BREAKER_FAILURES:-5}
+  LLM_BREAKER_OPEN_SECONDS: ${LLM_BREAKER_OPEN_SECONDS:-30.0}
+  REDIS_URL: redis://redis:6379/0
+  # Never inherited from .env. Workers authenticate nobody (who a job belongs to is in its row), and with
+  # AUTH_ENABLED=true the settings would demand WorkOS credentials these containers do not have, so they would
+  # crash on their first job.
+  AUTH_ENABLED: "false"
+  RAG_MAX_FILE_BYTES: ${RAG_MAX_FILE_BYTES:-20971520}
+  RAG_MAX_EXTRACTED_CHARS: ${RAG_MAX_EXTRACTED_CHARS:-2000000}
+  RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE:-1200}
+  RAG_CHUNK_OVERLAP: ${RAG_CHUNK_OVERLAP:-150}
+  JOBS_LEASE_SECONDS: ${JOBS_LEASE_SECONDS:-60}
+  JOBS_HEARTBEAT_SECONDS: ${JOBS_HEARTBEAT_SECONDS:-10}
+  JOBS_MAX_ATTEMPTS: ${JOBS_MAX_ATTEMPTS:-4}
+  JOBS_RETRY_BASE_SECONDS: ${JOBS_RETRY_BASE_SECONDS:-5}
+  JOBS_RETRY_CAP_SECONDS: ${JOBS_RETRY_CAP_SECONDS:-300}
+  # Retries a job gets for free when the model is busy (a 429, or the per-minute figures in LLM_GATEWAY_ENDPOINTS).
+  JOBS_BUSY_RETRIES: ${JOBS_BUSY_RETRIES:-30}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+  SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+  SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+  WORKER_HEALTH_FILE: /run/worker/worker.alive
+  METRICS_PORT: "9464"
+
+# What the two API replicas need to offer the job routes. They never connect to the broker: creating a job only
+# writes to PostgreSQL (the relay delivers it), so they get no RabbitMQ credentials. Compose merges these keys
+# into the replicas' own environment from docker-compose.mlflow.yml.
+x-api-jobs-environment: &api-jobs-environment
+  JOBS_ENABLED: "true"
+  JOBS_MAX_ATTEMPTS: ${JOBS_MAX_ATTEMPTS:-4}
+  JOBS_FAST_LANE_MAX_BYTES: ${JOBS_FAST_LANE_MAX_BYTES:-1048576}
+  JOBS_MAX_ACTIVE_PER_TENANT: ${JOBS_MAX_ACTIVE_PER_TENANT:-20}
+  JOBS_MAX_PENDING_BLOB_BYTES: ${JOBS_MAX_PENDING_BLOB_BYTES:-536870912}
+
+x-worker-service: &worker-service
+  # The API image: the handlers are the API's own ingestion and evaluation code, so the two cannot drift apart.
+  # `pull_policy: never` keeps Compose from trying to download a tag that only exists locally. JOBS_IMAGE lets a
+  # test run use an image built for it without retagging the API's.
+  image: ${JOBS_IMAGE:-ai-engineer-api-local:${API_IMAGE_TAG:-latest}}
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    broker-setup:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    mlflow:
+      condition: service_healthy
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  # A worker serves no HTTP, so the image's :8001 probe would fail forever. It writes a heartbeat file every
+  # second instead; if the file goes stale the event loop is stuck (the process also ends itself then).
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/run/worker/worker.alive')<30 else 1)
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+  # Long enough for a running job to reach a checkpoint and hand itself back (the worker's own grace is 45 s).
+  stop_grace_period: 60s
+  tmpfs:
+    - /run/worker:uid=10001,gid=10001,mode=0700
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  api:
+    environment: *api-jobs-environment
+
+  api-2:
+    environment: *api-jobs-environment
+
+  rabbitmq:
+    # Pinned, with the version the design was measured against (docs/async_jobs.md). Upgrade deliberately.
+    image: rabbitmq:4.4.0-management
+    # A fixed hostname fixes the node name (rabbit@rabbitmq), which names the data directory: without it a
+    # recreated container would start with an empty broker next to its old data.
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      # Creates this administrator on first start only. `guest` is never created, and broker-setup removes it
+      # if it exists.
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_ADMIN_USER:-admin}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_ADMIN_PASSWORD:?Set RABBITMQ_ADMIN_PASSWORD in .env}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - ./rabbitmq/rabbitmq.conf:/etc/rabbitmq/conf.d/90-ai-lab.conf:ro
+    ports:
+      # Loopback only. AMQP (5672) and the Prometheus endpoint (15692) are published nowhere: containers reach
+      # them on the Compose network.
+      - "127.0.0.1:${RABBITMQ_MANAGEMENT_PORT:-15672}:15672"
+    mem_limit: 1g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    stop_grace_period: 60s
+    healthcheck:
+      test:
+        - CMD
+        - rabbitmq-diagnostics
+        - -q
+        - check_running
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  broker-setup:
+    # Runs once per `up` and exits: creates the virtual host, the relay and worker users with the permissions they
+    # need and no more, the queue policies and the connection limits, then reads the broker back and fails on any
+    # difference. Idempotent, so it is also the way to repair a broker whose data was lost.
+    image: ${JOBS_IMAGE:-ai-engineer-api-local:${API_IMAGE_TAG:-latest}}
+    pull_policy: never
+    restart: "no"
+    command:
+      - python
+      - scripts/broker_setup.py
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_MANAGEMENT_URL: http://rabbitmq:15672
+      RABBITMQ_ADMIN_USER: ${RABBITMQ_ADMIN_USER:-admin}
+      RABBITMQ_ADMIN_PASSWORD: ${RABBITMQ_ADMIN_PASSWORD:?Set RABBITMQ_ADMIN_PASSWORD in .env}
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/ai-lab}
+      RABBITMQ_RELAY_PASSWORD: ${RABBITMQ_RELAY_PASSWORD:?Set RABBITMQ_RELAY_PASSWORD in .env}
+      RABBITMQ_WORKER_PASSWORD: ${RABBITMQ_WORKER_PASSWORD:?Set RABBITMQ_WORKER_PASSWORD in .env}
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  job-relay:
+    # Moves outbox rows into the broker (with publisher confirms), records dead letters, and, on one instance at
+    # a time, recovers jobs whose worker died and republishes messages the broker lost. Run two for availability:
+    # a database advisory lock keeps recovery single.
+    image: ${JOBS_IMAGE:-ai-engineer-api-local:${API_IMAGE_TAG:-latest}}
+    pull_policy: never
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - ai_engineer_lab.messaging.relay
+    depends_on:
+      broker-setup:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_PORT: "5672"
+      RABBITMQ_VHOST: ${RABBITMQ_VHOST:-/ai-lab}
+      RABBITMQ_USER: relay
+      RABBITMQ_PASSWORD: ${RABBITMQ_RELAY_PASSWORD:?Set RABBITMQ_RELAY_PASSWORD in .env}
+      JOBS_LEASE_SECONDS: ${JOBS_LEASE_SECONDS:-60}
+      JOBS_STALE_QUEUED_SECONDS: ${JOBS_STALE_QUEUED_SECONDS:-300}
+      JOBS_FAILED_BLOB_RETENTION_DAYS: ${JOBS_FAILED_BLOB_RETENTION_DAYS:-7}
+      JOBS_OUTBOX_RETENTION_DAYS: ${JOBS_OUTBOX_RETENTION_DAYS:-3}
+      # The relay also ends the time travel of approval threads that ran out of days (it runs while the API is idle).
+      HITL_TIME_TRAVEL_DAYS: ${HITL_TIME_TRAVEL_DAYS:-7}
+      HITL_PURGE_EVERY_SECONDS: ${HITL_PURGE_EVERY_SECONDS:-600}
+      HITL_PURGE_BATCH: ${HITL_PURGE_BATCH:-100}
+      HITL_LEDGER_RETENTION_DAYS: ${HITL_LEDGER_RETENTION_DAYS:-0}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+      RELAY_HEALTH_FILE: /run/relay/relay.alive
+      METRICS_PORT: "9465"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/run/relay/relay.alive')<30 else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 30s
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/relay:uid=10001,gid=10001,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+  worker-interactive:
+    <<: *worker-service
+    command:
+      - python
+      - -m
+      - ai_engineer_lab.messaging.worker
+      - --queues
+      - q.ingest.fast
+      - --concurrency
+      - "${JOBS_FAST_CONCURRENCY:-4}"
+    environment: *worker-environment
+    mem_limit: 768m
+
+  worker-batch:
+    <<: *worker-service
+    command:
+      - python
+      - -m
+      - ai_engineer_lab.messaging.worker
+      - --queues
+      - q.ingest.bulk
+      - --concurrency
+      - "${JOBS_BULK_CONCURRENCY:-2}"
+    environment: *worker-environment
+    # Large documents are extracted in memory.
+    mem_limit: 1536m
+
+  worker-eval:
+    <<: *worker-service
+    command:
+      - python
+      - -m
+      - ai_engineer_lab.messaging.worker
+      - --queues
+      - q.eval.judge
+      # One at a time, always: an evaluation owns the MLflow workspace for the whole process while it reads
+      # traces, and the judge shares one model. The worker enforces this too (LANE_LIMITS).
+      - --concurrency
+      - "1"
+    environment: *worker-environment
+    mem_limit: 768m
+
+volumes:
+  rabbitmq_data:

@@ -1,0 +1,180 @@
+# Monitoring overlay: Prometheus, Grafana and the exporters that feed them.
+#
+# It is merged onto the main stack and joins its network, so always pass both files:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.monitoring.yml \
+#     --env-file .env up -d --build
+#
+# What is scraped (see docker/prometheus/prometheus.yml):
+#   apisix            gateway request rate, errors, latency, replica health
+#   api, api-2        per-replica request metrics, in-flight, process CPU and memory
+#   redis, redis-state, postgres   exporters for the data stores (redis-state holds the limiter's counters)
+#   blackbox          reachability and latency of MLflow and Ollama
+#   cadvisor          CPU, memory and network per container
+#
+# Exposure: Prometheus and Grafana are published on the host loopback only. The
+# exporters publish nothing; Prometheus reaches them on the Compose network.
+# Grafana has no anonymous access and no default password: GRAFANA_ADMIN_PASSWORD
+# is required.
+
+services:
+  prometheus:
+    image: prom/prometheus:v3.15.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Whichever limit is hit first applies, so a busy day cannot fill the disk.
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+      - --storage.tsdb.retention.size=${PROMETHEUS_RETENTION_SIZE:-5GB}
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./prometheus/rules:/etc/prometheus/rules:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - --no-verbose
+        - --tries=1
+        - --spider
+        - http://localhost:9090/-/healthy
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # Groups and routes the alerts Prometheus fires, and emails them (docker/alertmanager/alertmanager.yml).
+  # It also shows them at http://localhost:9093.
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # The SMTP password, kept outside the repository. Until you set the variable, an empty
+      # placeholder is mounted so the stack still starts (the email then fails to authenticate).
+      - ${ALERTMANAGER_SMTP_PASSWORD_FILE:-./alertmanager/smtp_password.empty}:/etc/alertmanager/smtp_password:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - --no-verbose
+        - --tries=1
+        - --spider
+        - http://localhost:9093/-/healthy
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  grafana:
+    image: grafana/grafana:13.2.4
+    restart: unless-stopped
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/00-overview.json
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # Datasource and dashboards are provisioned from files, so a fresh volume
+      # comes up fully configured and the dashboards live in version control.
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:3000/api/health > /dev/null || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.93.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+
+  redis-state-exporter:
+    # The limiter's own Redis (redis-state): it never evicts, so what to watch is how full it is.
+    image: oliver006/redis_exporter:v1.93.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis-state:6379
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.20.1
+    restart: unless-stopped
+    environment:
+      # Credentials are passed separately, so a password with special characters
+      # needs no URL encoding. This reuses the application role; a dedicated
+      # pg_monitor role would be the next hardening step.
+      DATA_SOURCE_URI: postgres:5432/${POSTGRES_DB:-mlflow_langgraph}?sslmode=disable
+      DATA_SOURCE_USER: ${POSTGRES_USER:-ai_engineer}
+      DATA_SOURCE_PASS: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+  blackbox:
+    # Probes services that expose no Prometheus metrics of their own (MLflow,
+    # Ollama): is the endpoint up, and how long does it take to answer.
+    image: prom/blackbox-exporter:v0.28.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/blackbox/blackbox.yml
+    volumes:
+      - ./prometheus/blackbox.yml:/etc/blackbox/blackbox.yml:ro
+    extra_hosts:
+      # Ollama runs on the host, as it does for the MLflow gateway.
+      - "host.docker.internal:host-gateway"
+
+  cadvisor:
+    # Per-container CPU, memory and network. The read-only mounts are what
+    # cAdvisor needs to see the other containers' cgroups. It runs without
+    # privileged mode and without /dev/kmsg, which is what OOM-kill events would
+    # need, so those are not collected (see docs/monitoring.md, known gaps).
+    image: ghcr.io/google/cadvisor:v0.60.6
+    restart: unless-stopped
+    command:
+      - --docker_only=true
+      # The default of 1s is for interactive use; Prometheus scrapes every 15s.
+      - --housekeeping_interval=15s
+      # Keep only the Compose service name as a label (container_label_com_docker_compose_service)
+      # instead of every container label, which would bloat each series.
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.service
+      - --enable_metrics=cpu,memory,network
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=all
+      - -c
+      - log_min_duration_statement=200
+    volumes:
+      - ./postgres/init-monitoring.sql:/docker-entrypoint-initdb.d/20-monitoring.sql:ro
+
+volumes:
+  prometheus_data:
+  grafana_data:
+  alertmanager_data:

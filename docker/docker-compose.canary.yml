@@ -1,0 +1,40 @@
+# A canary of the API: one extra replica on a different image tag, given a share of the gateway's traffic.
+#
+# Do not start this by hand: `python scripts/release.py canary start <tag>` writes the gateway file this overlay
+# mounts (docker/apisix/apisix.canary.yaml, ignored by git) and sets the traffic share. See docs/releases.md.
+#
+#   docker compose -f docker/docker-compose.mlflow.yml [... your overlays ...] -f docker/docker-compose.canary.yml \
+#     --env-file .env up -d api-canary apisix
+#
+# The canary is the real API service (same environment, same database, same Redis) with its own name and the image
+# CANARY_IMAGE_TAG, so it needs nothing the stable replicas do not have. It is never built here: the image must exist
+# (`python scripts/release.py build`). The gateway sends it `CANARY_PERCENT` of the requests; with the share at 0, or the
+# overlay off, the stable replicas serve everything.
+services:
+  api-canary:
+    extends:
+      file: docker-compose.mlflow.yml
+      service: api
+    # The same image name as the stable replicas, another tag: `${CANARY_IMAGE_TAG:?...}` has no default on purpose, so
+    # a canary can never silently run the stable version.
+    image: ai-engineer-api-local:${CANARY_IMAGE_TAG:?Set CANARY_IMAGE_TAG (python scripts/release.py canary start <tag>)}
+    # Never built from the working tree: a missing tag is an error, not a build of whatever is checked out.
+    build: !reset null
+    pull_policy: never
+    environment:
+      API_INSTANCE_NAME: api-canary
+
+  apisix:
+    # The gateway reads the generated file, which adds the canary to the API's upstream. `create_host_path: false` makes a
+    # missing file an error instead of Docker creating a directory of that name.
+    volumes:
+      - type: bind
+        source: ./apisix/config.yaml
+        target: /usr/local/apisix/conf/config.yaml
+        read_only: true
+      - type: bind
+        source: ./apisix/apisix.canary.yaml
+        target: /usr/local/apisix/conf/apisix.yaml
+        read_only: true
+        bind:
+          create_host_path: false

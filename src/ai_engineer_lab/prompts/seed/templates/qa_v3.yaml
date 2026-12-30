@@ -1,0 +1,19 @@
+name: qa
+version: v3
+description: Q&A with structured output request and confidence signal
+template: |
+  Answer the following question. Structure your response as:
+  1. A direct one-sentence answer
+  2. A supporting explanation (2-3 sentences)
+  3. Confidence: high / medium / low
+  {% if audience %}
+  Write for a {{ audience }} audience.
+  {% endif %}
+  {% if context %}
+  Use this context to inform your answer:
+  {{ context }}
+  {% endif %}
+
+  Question: {{ question }}
+
+  Answer:

@@ -1,0 +1,12 @@
+# Blackbox exporter modules. One module is enough: a 2xx answer within the timeout.
+modules:
+  http_2xx:
+    prober: http
+    timeout: 5s
+    http:
+      method: GET
+      follow_redirects: false
+      # host.docker.internal can resolve to both address families; the host-side
+      # services listen on IPv4.
+      preferred_ip_protocol: ip4
+      ip_protocol_fallback: false

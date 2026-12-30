@@ -1,0 +1,1485 @@
+# Unit tests for docker/prometheus/rules/alerts.yml. They feed synthetic series
+# through the real rules, so they prove the alert *logic* (thresholds, the
+# response_source split, minimum-traffic guards, exclusions), not that the metric
+# names exist: that part is confirmed against a running stack.
+#
+#   promtool test rules docker/prometheus/tests/alerts_test.yml
+#
+# Series notation: `a b c` are samples one `interval` apart; `0+30x20` starts at 0
+# and adds 30 per step for 20 steps (a counter growing at 30 per interval).
+
+rule_files:
+  - ../rules/alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # ── availability ───────────────────────────────────────────────────────────
+
+  - name: a replica that stops answering fires ApiReplicaDown only after a minute
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", replica="api-2", instance="api-2:8001"}'
+        values: "1 1 0 0 0 0"
+      - series: 'up{job="api", replica="api", instance="api:8001"}'
+        values: "1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: ApiReplicaDown
+        exp_alerts: [] # down for one evaluation: still pending
+      - eval_time: 4m
+        alertname: ApiReplicaDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: api
+              job: api
+              replica: api-2
+              instance: api-2:8001
+            exp_annotations:
+              summary: "API replica api-2 is not answering Prometheus"
+              description: "The replica is down or hung. The gateway should already have ejected it; confirm with the replica health panel and `docker compose logs api-2`."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 4m
+        alertname: ApiNoReplicaUp
+        exp_alerts: [] # api is still up
+
+  - name: losing both replicas fires ApiNoReplicaUp
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", replica="api", instance="api:8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'up{job="api", replica="api-2", instance="api-2:8001"}'
+        values: "0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ApiNoReplicaUp
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: api
+            exp_annotations:
+              summary: Every API replica is down
+              description: The gateway has no healthy upstream; every request fails.
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: each data store and the gateway alert when their scrape reports down
+    interval: 1m
+    input_series:
+      - series: 'up{job="apisix", instance="apisix:9091"}'
+        values: "1 1 0 0 0 0"
+      - series: 'pg_up{job="postgres", instance="postgres-exporter:9187"}'
+        values: "1 0 0 0 0 0"
+      - series: 'redis_up{job="redis", instance="redis-exporter:9121"}'
+        values: "1 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GatewayDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: gateway
+              job: apisix
+              instance: apisix:9091
+            exp_annotations:
+              summary: The APISIX gateway is not answering Prometheus
+              description: "Nothing can reach the API while the gateway is down. Check `docker compose ps apisix` and `docker compose logs apisix`; an apisix.yaml that fails to load is the usual cause."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 4m
+        alertname: PostgresDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: data
+              job: postgres
+              instance: postgres-exporter:9187
+            exp_annotations:
+              summary: The exporter cannot connect to Postgres
+              description: "Sessions, human-in-the-loop state, vectors and the MLflow backend all depend on it."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 4m
+        alertname: RedisDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: data
+              job: redis
+              instance: redis-exporter:9121
+            exp_annotations:
+              summary: The exporter cannot connect to Redis
+              description: "The token budget (redis-state) and the response cache (redis) depend on it; the instance label says which."
+              runbook: docs/monitoring.md#alert-reference
+
+  # The series below are what APISIX really exposes: healthy replicas by IP (1), the old IP of a
+  # recreated replica (0, stale), and the configured host names (0, never probed themselves).
+  - name: a replica that answers Prometheus but is out of rotation at the gateway alerts
+    interval: 1m
+    input_series:
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="172.19.0.6", port="8001"}'
+        values: "1 1 1 1 1 1"
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="172.19.0.7", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="api", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="api-2", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'up{job="api", replica="api"}'
+        values: "1 1 1 1 1 1"
+      - series: 'up{job="api", replica="api-2"}'
+        values: "1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: ReplicaUnhealthyAtGateway
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: ReplicaUnhealthyAtGateway
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: gateway
+            exp_annotations:
+              summary: The gateway sees fewer healthy API replicas than Prometheus does
+              description: "A replica answers Prometheus but not the gateway's /livez health check, so it receives no traffic until it passes again. Compare `X-Served-By` over several requests and look at the gateway's upstream health panel."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: stale gateway entries and a stopped replica never raise the unhealthy-at-gateway alert
+    interval: 1m
+    input_series:
+      # one replica stopped: Prometheus cannot scrape it and the gateway has dropped it (ApiReplicaDown's job)
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="172.19.0.6", port="8001"}'
+        values: "1 1 1 1 1 1"
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="172.19.0.3", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="api-2", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'up{job="api", replica="api"}'
+        values: "1 1 1 1 1 1"
+      - series: 'up{job="api", replica="api-2"}'
+        values: "0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ReplicaUnhealthyAtGateway
+        exp_alerts: []
+
+  - name: when the gateway sees no healthy replica at all while Prometheus does, it alerts
+    interval: 1m
+    input_series:
+      - series: 'apisix_upstream_status{name="/upstreams/api", ip="172.19.0.6", port="8001"}'
+        values: "0 0 0 0 0 0"
+      - series: 'up{job="api", replica="api"}'
+        values: "1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ReplicaUnhealthyAtGateway
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: gateway
+            exp_annotations:
+              summary: The gateway sees fewer healthy API replicas than Prometheus does
+              description: "A replica answers Prometheus but not the gateway's /livez health check, so it receives no traffic until it passes again. Compare `X-Served-By` over several requests and look at the gateway's upstream health panel."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: only the backend that fails its probe alerts
+    interval: 1m
+    input_series:
+      - series: 'probe_success{job="blackbox-http", service="ollama", instance="http://host.docker.internal:11434/api/tags"}'
+        values: "1 1 0 0 0 0 0"
+      - series: 'probe_success{job="blackbox-http", service="mlflow", instance="http://mlflow:5000/health"}'
+        values: "1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: BackendProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: backend
+              job: blackbox-http
+              service: ollama
+              instance: http://host.docker.internal:11434/api/tags
+            exp_annotations:
+              summary: "ollama is not answering HTTP probes"
+              description: "http://host.docker.internal:11434/api/tags did not return 2xx within the probe timeout. Ollama down means no model answers; MLflow down means no model gateway and no tracing."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a dead exporter alerts, but the gateway and replicas leave that to their own rules
+    interval: 1m
+    input_series:
+      - series: 'up{job="redis", instance="redis-exporter:9121"}'
+        values: "0 0 0 0 0 0 0 0 0 0"
+      - series: 'up{job="api", replica="api", instance="api:8001"}'
+        values: "0 0 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ScrapeTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: monitoring
+              job: redis
+              instance: redis-exporter:9121
+            exp_annotations:
+              summary: "Prometheus cannot scrape redis (redis-exporter:9121)"
+              description: "Metrics for this target are missing, so its alerts cannot fire. If it is cadvisor on Docker Desktop, see the known gaps in docs/monitoring.md."
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── gateway ────────────────────────────────────────────────────────────────
+
+  - name: a sustained 5xx ratio with real traffic fires GatewayServerErrors
+    interval: 1m
+    input_series:
+      - series: 'apisix_http_status{code="200", route="default", response_source="upstream"}'
+        values: "0+30x20"
+      - series: 'apisix_http_status{code="502", route="default", response_source="nginx"}'
+        values: "0+10x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GatewayServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: gateway
+            exp_annotations:
+              summary: "25% of gateway responses are 5xx"
+              description: 'Split by response_source on the gateway dashboard: "nginx" means the gateway could not get an answer from a replica, "upstream" means a replica answered with an error.'
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a small 5xx ratio does not alert
+    interval: 1m
+    input_series:
+      - series: 'apisix_http_status{code="200", route="default", response_source="upstream"}'
+        values: "0+100x20"
+      - series: 'apisix_http_status{code="500", route="default", response_source="upstream"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GatewayServerErrors
+        exp_alerts: []
+
+  - name: a high ratio on almost no traffic does not alert
+    interval: 1m
+    input_series:
+      - series: 'apisix_http_status{code="200", route="default", response_source="upstream"}'
+        values: "0+1x20"
+      - series: 'apisix_http_status{code="500", route="default", response_source="upstream"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: GatewayServerErrors
+        exp_alerts: []
+
+  - name: responses generated by nginx itself are attributed to their route, replica errors are not
+    interval: 1m
+    input_series:
+      - series: 'apisix_http_status{code="504", route="chat-stream", response_source="nginx"}'
+        values: "0+1x20"
+      - series: 'apisix_http_status{code="500", route="default", response_source="upstream"}'
+        values: "0+5x20"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: GatewayCannotReachReplicas
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: gateway
+              route: chat-stream
+            exp_annotations:
+              summary: "The gateway is failing to get answers on route chat-stream"
+              description: "Connection refused or a timeout between the gateway and the replicas. A replica is down, or model calls are outliving the route's read timeout in docker/apisix/apisix.yaml."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: gateway limits alert, the app's own 429s do not count as gateway limits
+    interval: 1m
+    input_series:
+      - series: 'apisix_http_status{code="429", route="chat-stream", response_source="apisix"}'
+        values: "0+12x30"
+      - series: 'apisix_http_status{code="429", route="default", response_source="upstream"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GatewayLimitsConstantlyRejecting
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: gateway
+              route: chat-stream
+            exp_annotations:
+              summary: "Gateway limits are rejecting requests on route chat-stream"
+              description: "Sustained rejections mean the concurrency or rate caps are too tight for real demand, or one client is abusing the route. Compare with Ollama saturation before raising a cap: the caps protect the model."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: slow routes that do no model work alert, fast ones and LLM routes do not
+    interval: 1m
+    input_series:
+      # default: everything between 1 s and 5 s, so p95 is about 4.8 s.
+      - series: 'apisix_http_latency_bucket{type="request", route="default", le="1000"}'
+        values: "0+0x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="default", le="5000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="default", le="+Inf"}'
+        values: "0+10x30"
+      # auth: all under one second.
+      - series: 'apisix_http_latency_bucket{type="request", route="auth", le="1000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="auth", le="5000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="auth", le="+Inf"}'
+        values: "0+10x30"
+      # chat-stream is slow by design and outside this alert's route filter.
+      - series: 'apisix_http_latency_bucket{type="request", route="chat-stream", le="1000"}'
+        values: "0+0x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="chat-stream", le="+Inf"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: GatewayInteractiveRoutesSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: gateway
+              route: default
+            exp_annotations:
+              summary: "p95 latency on default is 4.8k ms"
+              description: "These routes do no model work and should answer in well under a second. Look at the upstream latency panel: slow replicas or a slow database."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: slow LLM routes alert near their timeout while quick ones do not
+    interval: 1m
+    input_series:
+      # chat-stream: every request lands in the 180000 ms bucket, so p95 is far above 120 s.
+      - series: 'apisix_http_latency_bucket{type="request", route="chat-stream", le="60000"}'
+        values: "0+0x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="chat-stream", le="180000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="chat-stream", le="+Inf"}'
+        values: "0+10x30"
+      # llm-blocking: all requests under 60 s.
+      - series: 'apisix_http_latency_bucket{type="request", route="llm-blocking", le="60000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="llm-blocking", le="180000"}'
+        values: "0+10x30"
+      - series: 'apisix_http_latency_bucket{type="request", route="llm-blocking", le="+Inf"}'
+        values: "0+10x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: GatewayLlmRoutesNearTimeout
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: gateway
+              route: chat-stream
+            exp_annotations:
+              summary: "p95 on chat-stream is 174k ms, close to the read timeout"
+              description: "Model calls are close to being cut off by the gateway. Ollama is saturated or a model is loading cold; check backend probe latency."
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── api ────────────────────────────────────────────────────────────────────
+
+  - name: errors on one replica are reported for that replica only
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{replica="api", route="/chat/agent", status="200", method="POST"}'
+        values: "0+30x20"
+      - series: 'http_requests_total{replica="api", route="/chat/agent", status="500", method="POST"}'
+        values: "0+10x20"
+      - series: 'http_requests_total{replica="api-2", route="/chat/agent", status="200", method="POST"}'
+        values: "0+30x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ApiServerErrors
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: api
+              replica: api
+            exp_annotations:
+              summary: "api: 25% of responses are 5xx"
+              description: "Errors inside the application. Compare the two replicas: if only one is failing, suspect that instance; if both, a shared dependency."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: chat failures are reported per model, and blocked prompts do not dilute the ratio
+    interval: 1m
+    input_series:
+      # model-a: half of its chats fail.
+      - series: 'chat_outcomes_total{outcome="error", model="model-a", replica="api"}'
+        values: "0+6x20"
+      - series: 'chat_outcomes_total{outcome="done", model="model-a", replica="api"}'
+        values: "0+6x20"
+      # model-b: healthy.
+      - series: 'chat_outcomes_total{outcome="done", model="model-b", replica="api"}'
+        values: "0+30x20"
+      # model-c: 40% failing, but flooded with blocked prompts. Counting those as
+      # attempts would dilute the ratio to 3.6% and hide the failures.
+      - series: 'chat_outcomes_total{outcome="error", model="model-c", replica="api"}'
+        values: "0+4x20"
+      - series: 'chat_outcomes_total{outcome="done", model="model-c", replica="api"}'
+        values: "0+6x20"
+      - series: 'chat_outcomes_total{outcome="blocked", model="model-c", replica="api"}'
+        values: "0+100x20"
+      # model-d: every chat fails, but only one a minute: too little traffic to alert on.
+      - series: 'chat_outcomes_total{outcome="error", model="model-d", replica="api"}'
+        values: "0+1x20"
+      # model-e: half of its chats break off after part of the answer was sent: they count as failures too.
+      - series: 'chat_outcomes_total{outcome="interrupted", model="model-e", replica="api"}'
+        values: "0+6x20"
+      - series: 'chat_outcomes_total{outcome="done", model="model-e", replica="api"}'
+        values: "0+6x20"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ChatFailures
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: api
+              model: model-a
+            exp_annotations:
+              summary: "50% of chats on model-a are failing"
+              description: "The model call failed or was interrupted. Users get an error event inside a normal 200 response, so the 5xx panels stay clean. Check the Ollama probe, then the MLflow gateway log for that endpoint."
+              runbook: docs/monitoring.md#alert-reference
+          - exp_labels:
+              severity: critical
+              layer: api
+              model: model-c
+            exp_annotations:
+              summary: "40% of chats on model-c are failing"
+              description: "The model call failed or was interrupted. Users get an error event inside a normal 200 response, so the 5xx panels stay clean. Check the Ollama probe, then the MLflow gateway log for that endpoint."
+              runbook: docs/monitoring.md#alert-reference
+          - exp_labels:
+              severity: critical
+              layer: api
+              model: model-e
+            exp_annotations:
+              summary: "50% of chats on model-e are failing"
+              description: "The model call failed or was interrupted. Users get an error event inside a normal 200 response, so the 5xx panels stay clean. Check the Ollama probe, then the MLflow gateway log for that endpoint."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a model whose calls need retries raises ModelRetriesHigh, a healthy or quiet one does not
+    interval: 1m
+    input_series:
+      # model-a: 6 calls a minute and 10 attempts: four were retried and then answered, so no call failed and nothing
+      # else (the breaker, ChatFailures) can see it.
+      - series: 'provider_calls_total{model="model-a", replica="api"}'
+        values: "0+6x30"
+      - series: 'provider_attempts_total{model="model-a", outcome="ok", replica="api"}'
+        values: "0+6x30"
+      - series: 'provider_attempts_total{model="model-a", outcome="server_error", replica="api"}'
+        values: "0+4x30"
+      # model-b: healthy, every call is one attempt.
+      - series: 'provider_calls_total{model="model-b", replica="api"}'
+        values: "0+6x30"
+      - series: 'provider_attempts_total{model="model-b", outcome="ok", replica="api"}'
+        values: "0+6x30"
+      # model-c: every call is retried, but one call a minute is too little traffic to alert on.
+      - series: 'provider_calls_total{model="model-c", replica="api"}'
+        values: "0+1x30"
+      - series: 'provider_attempts_total{model="model-c", outcome="ok", replica="api"}'
+        values: "0+2x30"
+      # model-d: a few retries (7 attempts for 6 calls, 1.17), under the threshold of 1.2.
+      - series: 'provider_calls_total{model="model-d", replica="api"}'
+        values: "0+6x30"
+      - series: 'provider_attempts_total{model="model-d", outcome="ok", replica="api"}'
+        values: "0+7x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ModelRetriesHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: api
+              model: model-a
+            exp_annotations:
+              summary: "model-a needs 1.67 provider attempts for each call"
+              description: "Many calls to this model are only answered on a retry (a timeout, a 429, a 5xx or a failed connection), so the model is degraded even though no chat is failing yet and the breaker has not opened. Each retry is billed by the provider and counts against its per-minute limits. On the API dashboard, \"Attempts per call by model\" shows this ratio and \"Attempts by outcome / min\" shows what the failed attempts were (timeout, server_error, rate_limited); then look at the provider's status and the MLflow gateway log. Mostly rate_limited means the shared provider account is near its limit (docs/provider_limits.md)."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: failed logins and expired sessions raise AuthFailuresElevated
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{replica="api", route="/chat", status="401", method="POST"}'
+        values: "0+40x40"
+      - series: 'http_requests_total{replica="api-2", route="/chat", status="403", method="POST"}'
+        values: "0+20x40"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: AuthFailuresElevated
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: security
+            exp_annotations:
+              summary: "1 authentication failures per second"
+              description: "Either clients are running with expired sessions (a broken login flow) or someone is probing credentials. Check the route breakdown on the API dashboard."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: the token budget notice fires on a 429 from any budgeted route, not on other routes
+    interval: 1m
+    input_series:
+      # only a budgeted route is quiet at first, then rejects
+      - series: 'http_requests_total{replica="api", route="/chat/agent", status="429", method="POST"}'
+        values: "0 0 0 1 1 1 1"
+      # a route that is not budgeted answering 429 is a gateway or other limit, not this alert
+      - series: 'http_requests_total{replica="api", route="/eval/judge", status="429", method="POST"}'
+        values: "0 0 0 5 5 5 5"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DailyTokenBudgetExhausted
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              layer: api
+            exp_annotations:
+              summary: A user or an organization hit a token budget or a rate limit
+              description: Expected behaviour of DAILY_TOKEN_BUDGET and the TENANT_* quotas, not a fault.
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a 429 from the streamed agent route raises the budget notice too
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{replica="api", route="/chat/agent/stream", status="429", method="POST"}'
+        values: "0 0 0 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DailyTokenBudgetExhausted
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              layer: api
+            exp_annotations:
+              summary: A user or an organization hit a token budget or a rate limit
+              description: Expected behaviour of DAILY_TOKEN_BUDGET and the TENANT_* quotas, not a fault.
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: the limiter failing open alerts after two minutes, per stage, and a release that expired does not
+    interval: 1m
+    input_series:
+      - series: 'limiter_fail_open_total{replica="api", stage="admission"}'
+        values: "0+1x30"
+      - series: 'limiter_fail_open_total{replica="api-2", stage="admission"}'
+        values: "0+1x30"
+      # harmless: a running-request record that was not released expires by itself
+      - series: 'limiter_fail_open_total{replica="api", stage="release"}'
+        values: "0+5x30"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LimiterFailingOpen
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: LimiterFailingOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: api
+              stage: admission
+            exp_annotations:
+              summary: "Token limits are not being enforced or counted (admission)"
+              description: "Redis could not be used, so requests went on with their budget unchecked (admission, tpm) or their tokens uncounted (tracker, record): spend in this window is not in the budgets or quotas. The same stage label also covers a long agent run whose place could not be kept alive (renew, lease_lost) or was let go after running past INFLIGHT_MAX_SECONDS (lease_capped): that run is not counted against the person's and the organization's caps. lease_late is the near miss: a place was renewed after its time had passed (renewals were missed for a whole lease), which usually follows a Redis outage that has already raised this alert. Check the budget Redis (RedisDown, RedisMemoryNearLimit) and the Redis latency and breaker panels on the API dashboard."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a quiet limiter raises nothing
+    interval: 1m
+    input_series:
+      - series: 'limiter_fail_open_total{replica="api", stage="admission"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LimiterFailingOpen
+        exp_alerts: []
+
+  - name: slow limiter Redis calls on one replica alert after five minutes, even beside a fast replica
+    interval: 1m
+    input_series:
+      # api: every call lands in the 250-500 ms bucket (none at or under 250 ms), 60 a minute
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="0.005"}'
+        values: "0x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="0.25"}'
+        values: "0x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="0.5"}'
+        values: "0+60x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="+Inf"}'
+        values: "0+60x30"
+      # api-2: every call is fast, 600 a minute
+      - series: 'limiter_redis_seconds_bucket{replica="api-2", outcome="ok", le="0.005"}'
+        values: "0+600x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api-2", outcome="ok", le="0.25"}'
+        values: "0+600x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api-2", outcome="ok", le="0.5"}'
+        values: "0+600x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api-2", outcome="ok", le="+Inf"}'
+        values: "0+600x30"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: LimiterRedisSlow
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: LimiterRedisSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: api
+            exp_annotations:
+              summary: "The limiter's Redis calls are slow (p99 above 250 ms)"
+              description: "Every model request makes several Redis calls before it starts. A call is given up on after REDIS_TIMEOUT_SECONDS (1 s) and Redis is then left alone for REDIS_RETRY_SECONDS, so a Redis this slow is on its way to LimiterFailingOpen. Look at the commands and memory panels for the budget Redis."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a model whose breaker has been open for a minute alerts, per model, and a closed one does not
+    interval: 1m
+    input_series:
+      # api opened it at 1m and its test calls keep failing, so it stays open
+      - series: 'provider_breaker_open{replica="api", model="Haiku_model"}'
+        values: "0 1 1 1 1 1 1 1"
+      # api-2 opened it a minute later; the alert is per model, not per replica
+      - series: 'provider_breaker_open{replica="api-2", model="Haiku_model"}'
+        values: "0 0 1 1 1 1 1 1"
+      # a model that never failed
+      - series: 'provider_breaker_open{replica="api", model="Luna_model"}'
+        values: "0x7"
+      # a blip: open for 30 s, closed again before the alert's minute is up
+      - series: 'provider_breaker_open{replica="api", model="Sonnet_model"}'
+        values: "0 1 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ModelBreakerOpen
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ModelBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: api
+              model: Haiku_model
+            exp_annotations:
+              summary: "A model is not answering and its calls are being refused (Haiku_model)"
+              description: "At least one API process has had no answer to several calls in a row to this model (a timeout, a failed connection or a 5xx) and is refusing calls to it at once as \"not answering\" (503) instead of waiting out another timeout. Other models are unaffected. Look at provider_attempts_total by outcome and provider_attempt_seconds on the API dashboard, then at the provider and the MLflow gateway. It closes by itself once a test call is answered."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: fast limiter Redis calls raise nothing
+    interval: 1m
+    input_series:
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="0.005"}'
+        values: "0+600x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="0.25"}'
+        values: "0+600x30"
+      - series: 'limiter_redis_seconds_bucket{replica="api", outcome="ok", le="+Inf"}'
+        values: "0+600x30"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LimiterRedisSlow
+        exp_alerts: []
+
+  - name: an unbudgeted route answering 429 does not raise the budget notice
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{replica="api", route="/eval/judge", status="429", method="POST"}'
+        values: "0 0 0 5 5 5 5"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DailyTokenBudgetExhausted
+        exp_alerts: []
+
+  # ── dependencies ───────────────────────────────────────────────────────────
+
+  - name: The budget Redis evicting keys alerts after ten minutes, a quiet one does not, and the cache may evict
+    interval: 1m
+    input_series:
+      - series: 'redis_evicted_keys_total{job="redis", role="state", instance="redis-state-exporter:9121"}'
+        values: "0+1x30"
+      - series: 'redis_evicted_keys_total{job="redis", role="cache", instance="redis-exporter:9121"}'
+        values: "0+500x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RedisEvictingKeys
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: RedisEvictingKeys
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: data
+              job: redis
+              role: state
+              instance: redis-state-exporter:9121
+            exp_annotations:
+              summary: The budget Redis is evicting keys
+              description: "redis-state holds the per-user token budgets and the organization quotas and is configured never to evict (maxmemory-policy noeviction). Evicting means its policy was changed, or the budgets were pointed at the cache again (REDIS_STATE_URL): a person's spend can then be forgotten and their day starts again from zero."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: Redis with no maxmemory configured never raises the memory alert
+    interval: 1m
+    input_series:
+      - series: 'redis_memory_used_bytes{job="redis", role="state"}'
+        values: "500000000x20"
+      - series: 'redis_memory_max_bytes{job="redis", role="state"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RedisMemoryNearLimit
+        exp_alerts: []
+
+  - name: A nearly full budget Redis raises the memory alert, a cache at its limit does not
+    interval: 1m
+    input_series:
+      - series: 'redis_memory_used_bytes{job="redis", role="state", instance="redis-state-exporter:9121"}'
+        values: "62000000x20"
+      - series: 'redis_memory_max_bytes{job="redis", role="state", instance="redis-state-exporter:9121"}'
+        values: "64000000x20"
+      - series: 'redis_memory_used_bytes{job="redis", role="cache", instance="redis-exporter:9121"}'
+        values: "268000000x20"
+      - series: 'redis_memory_max_bytes{job="redis", role="cache", instance="redis-exporter:9121"}'
+        values: "268435456x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: RedisMemoryNearLimit
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: data
+              role: state
+              instance: redis-state-exporter:9121
+              job: redis
+            exp_annotations:
+              summary: "The budget Redis is at 96.88% of maxmemory"
+              description: "redis-state does not evict: at the limit it refuses writes, and the budgets and quotas stop being counted (the limiter fails open and logs each failure). Raise --maxmemory on redis-state, or find what is filling it (keys: budget:*, quota:*, inflight:*)."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: Postgres connection saturation is computed across all states
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_activity_count{datname="app", state="active"}'
+        values: "70x20"
+      - series: 'pg_stat_activity_count{datname="app", state="idle"}'
+        values: "20x20"
+      - series: 'pg_settings_max_connections{job="postgres"}'
+        values: "100x20"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: PostgresConnectionsHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: data
+            exp_annotations:
+              summary: "Postgres is using 90% of max_connections"
+              description: "Both replicas, MLflow and the checkpointer hold connections. New connections start failing at 100%."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a new deadlock raises PostgresDeadlocks
+    interval: 1m
+    input_series:
+      - series: 'pg_stat_database_deadlocks{datname="app"}'
+        values: "0 0 0 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: PostgresDeadlocks
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: data
+            exp_annotations:
+              summary: Postgres is detecting deadlocks
+              description: "Two transactions waited on each other and one was aborted. Look in the Postgres log for the statements involved."
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── containers ─────────────────────────────────────────────────────────────
+
+  - name: a container that keeps restarting is reported by its Compose service name
+    interval: 1m
+    input_series:
+      - series: 'container_start_time_seconds{container_label_com_docker_compose_service="api"}'
+        values: "100 100 200 200 300 300 400"
+      - series: 'container_start_time_seconds{container_label_com_docker_compose_service="redis"}'
+        values: "100 100 100 100 100 100 100"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ContainerRestartLoop
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: containers
+              container_label_com_docker_compose_service: api
+            exp_annotations:
+              summary: "api restarted 3 or more times in 15 minutes"
+              description: "A crash loop. `docker compose logs --tail 100 api` shows why."
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── monitoring itself ──────────────────────────────────────────────────────
+
+  - name: a rule that fails to evaluate is reported
+    interval: 1m
+    input_series:
+      - series: 'prometheus_rule_evaluation_failures_total{job="prometheus", instance="localhost:9090", rule_group="/etc/prometheus/rules/alerts.yml;gateway"}'
+        values: "0 0 0 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: PrometheusRuleEvaluationFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: monitoring
+              job: prometheus
+              instance: localhost:9090
+              rule_group: /etc/prometheus/rules/alerts.yml;gateway
+            exp_annotations:
+              summary: Prometheus is failing to evaluate alert rules
+              description: Some alerts may be silently not firing; check the Prometheus log.
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── background jobs ────────────────────────────────────────────────────────
+  # A container that is gone leaves no series behind (the relay and workers are found by DNS): Prometheus marks
+  # the series stale when the target disappears, which `stale` reproduces here (a bare `_` would leave the old
+  # value visible for the five-minute lookback). "Missing" alerts are therefore written against absence, and are
+  # gated on the broker's own `up` series so that a stack without the messaging overlay stays silent.
+
+  - name: a relay that has disappeared is reported only on a stack that runs the messaging overlay
+    interval: 1m
+    input_series:
+      - series: 'up{job="rabbitmq", instance="rabbitmq:15692"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-relay", instance="10.0.0.5:9465"}'
+        values: "1 1 stale stale stale stale stale stale"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: JobRelayMissing
+        exp_alerts: [] # gone for one evaluation: still pending
+      - eval_time: 6m
+        alertname: JobRelayMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+            exp_annotations:
+              summary: No job relay is running
+              description: "Jobs are still accepted (they wait in PostgreSQL) but none reaches a worker, dead letters are not recorded and stuck jobs are not recovered. `docker compose ps job-relay` and `docker compose logs --tail 100 job-relay`."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: without the messaging overlay there is no relay and no alert about it
+    interval: 1m
+    input_series:
+      - series: 'up{job="api", replica="api", instance="api:8001"}'
+        values: "1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: JobRelayMissing
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: JobWorkerServiceMissing
+        exp_alerts: []
+
+  - name: a relay that is up is not reported
+    interval: 1m
+    input_series:
+      - series: 'up{job="rabbitmq", instance="rabbitmq:15692"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-relay", instance="10.0.0.5:9465"}'
+        values: "1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: JobRelayMissing
+        exp_alerts: []
+
+  - name: a worker service with no running container is named
+    interval: 1m
+    input_series:
+      - series: 'up{job="rabbitmq", instance="rabbitmq:15692"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-interactive", instance="10.0.0.6:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-batch", instance="10.0.0.7:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: JobWorkerServiceMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              service: worker-eval
+            exp_annotations:
+              summary: "worker-eval has no running worker"
+              description: "Jobs for its queue wait until a worker is back. `docker compose ps worker-eval`; a worker that keeps restarting is reported by ContainerRestartLoop."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: scaled workers count once and a worker service that is fully up is not reported
+    interval: 1m
+    input_series:
+      - series: 'up{job="rabbitmq", instance="rabbitmq:15692"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-interactive", instance="10.0.0.6:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-interactive", instance="10.0.0.9:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-batch", instance="10.0.0.7:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+      - series: 'up{job="job-workers", service="worker-eval", instance="10.0.0.8:9464"}'
+        values: "1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: JobWorkerServiceMissing
+        exp_alerts: []
+
+  - name: queued jobs that nothing is starting fire only after ten minutes
+    interval: 1m
+    input_series:
+      - series: 'jobs_in_state{state="QUEUED", lane="ingest.fast"}'
+        values: "3x20"
+      - series: 'job_queue_wait_seconds_count{lane="ingest.fast"}'
+        values: "10x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: JobsWaitingWithNoWorker
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: JobsWaitingWithNoWorker
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+              lane: ingest.fast
+            exp_annotations:
+              summary: "Jobs are queued in ingest.fast and no worker is starting them"
+              description: "3 job(s) have waited for ten minutes and nothing in this lane has started or is running. The worker for the lane is down or cannot reach PostgreSQL or the broker; see JobWorkerServiceMissing and the workers' logs."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a queue behind a running job, or one that is being drained, is not reported
+    interval: 1m
+    input_series:
+      # the evaluation lane runs one job at a time: a queue behind a running job is normal
+      - series: 'jobs_in_state{state="QUEUED", lane="eval.judge"}'
+        values: "2x20"
+      - series: 'jobs_in_state{state="RUNNING", lane="eval.judge"}'
+        values: "1x20"
+      - series: 'job_queue_wait_seconds_count{lane="eval.judge"}'
+        values: "5x20"
+      # a busy lane whose jobs keep starting
+      - series: 'jobs_in_state{state="QUEUED", lane="ingest.bulk"}'
+        values: "4x20"
+      - series: 'job_queue_wait_seconds_count{lane="ingest.bulk"}'
+        values: "0+2x20"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: JobsWaitingWithNoWorker
+        exp_alerts: []
+
+  - name: a long backlog in a lane is reported but not the evaluation lane
+    interval: 1m
+    input_series:
+      - series: 'jobs_in_state{state="PENDING", lane="ingest.fast"}'
+        values: "30x20"
+      - series: 'jobs_in_state{state="QUEUED", lane="ingest.fast"}'
+        values: "30x20"
+      - series: 'jobs_in_state{state="QUEUED", lane="eval.judge"}'
+        values: "200x20"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: JobQueueBacklog
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: JobQueueBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              lane: ingest.fast
+            exp_annotations:
+              summary: "60 jobs are waiting in ingest.fast"
+              description: "Work arrives faster than the workers take it. Scale the lane's worker (`docker compose up -d --scale worker-interactive=3`) or raise its concurrency (JOBS_FAST_CONCURRENCY, JOBS_BULK_CONCURRENCY)."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: jobs that wait too long in a lane breach its target
+    interval: 1m
+    input_series:
+      # ten jobs a minute, all starting between 5 and 10 seconds after they became runnable
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="5"}'
+        values: "0x20"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="10"}'
+        values: "0+10x20"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="+Inf"}'
+        values: "0+10x20"
+      - series: 'job_queue_wait_seconds_count{lane="ingest.fast"}'
+        values: "0+10x20"
+      # a lane that starts everything within a second
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.bulk", le="1"}'
+        values: "0+10x20"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.bulk", le="60"}'
+        values: "0+10x20"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.bulk", le="+Inf"}'
+        values: "0+10x20"
+      - series: 'job_queue_wait_seconds_count{lane="ingest.bulk"}'
+        values: "0+10x20"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: JobQueueWaitSlaBreached
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              lane: ingest.fast
+            exp_annotations:
+              summary: "Jobs in ingest.fast wait longer than their target"
+              description: "95% of jobs should start within 5 s (ingest.fast), 60 s (ingest.bulk) or 15 minutes (ai_engineer_lab.evaluation.judge); the slowest 5% waited 9.75s. Add workers, or look for long jobs holding every slot."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a percentile of a handful of jobs is not an alert
+    interval: 1m
+    input_series:
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="5"}'
+        values: "0x20"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="10"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1"
+      - series: 'job_queue_wait_seconds_bucket{lane="ingest.fast", le="+Inf"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1"
+      - series: 'job_queue_wait_seconds_count{lane="ingest.fast"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: JobQueueWaitSlaBreached
+        exp_alerts: []
+
+  - name: a running job that stops reporting progress is flagged after ten minutes
+    interval: 1m
+    input_series:
+      - series: 'jobs_stalled{job="job-relay", instance="10.0.0.5:9465"}'
+        values: "0 0 2x20"
+      - series: 'jobs_stalled{job="job-relay", instance="10.0.0.6:9465"}'
+        values: "0x20" # a relay that is not the reconciler reports zero
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: JobsStalled
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: JobsStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+            exp_annotations:
+              summary: "2 running job(s) have reported no progress for over five minutes"
+              description: "The worker is alive (its lease is renewed) but the handler is stuck, usually on a slow or hung call to the model or MLflow. If it stays stuck the job's deadline fails it; cancel it from the jobs list to stop it sooner."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a high failure rate is reported per job type, and only with enough jobs to mean something
+    interval: 1m
+    input_series:
+      - series: 'jobs_processed_total{job_type="ingest.document", outcome="failed"}'
+        values: "0+1x20"
+      - series: 'jobs_processed_total{job_type="ingest.document", outcome="completed"}'
+        values: "0+1x20"
+      - series: 'jobs_processed_total{job_type="eval.judge", outcome="failed"}'
+        values: "0 0 0 0 0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1"
+      - series: 'jobs_processed_total{job_type="eval.judge", outcome="completed"}'
+        values: "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: JobFailureRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              job_type: ingest.document
+            exp_annotations:
+              summary: "50% of ingest.document jobs failed in the last 15 minutes"
+              description: "Failed jobs are listed in the jobs panel with the reason; an administrator can run them again once the cause is fixed. Many failures at once usually mean a dependency (MLflow, PostgreSQL, the model)."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: recoveries by the reconciler are reported with what it did
+    interval: 1m
+    input_series:
+      - series: 'reconciler_actions_total{action="lease_expired"}'
+        values: "0 0 0 1 1 1 1 1"
+      - series: 'reconciler_actions_total{action="republished"}'
+        values: "0 0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: JobRecoveryHappening
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              action: lease_expired
+            exp_annotations:
+              summary: "The reconciler had to recover jobs (lease_expired)"
+              description: "lease_expired: a worker died or hung and its job was taken over. republished: the broker lost a message and it was sent again. deadline_failed: a job ran out of time. One-off after a restart is normal; a steady stream is not."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a dead letter fires at once and the queue only if it is not drained
+    interval: 1m
+    input_series:
+      - series: 'dead_letters_total{reason="delivery_limit"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="q.dead", vhost="/ai-lab"}'
+        values: "0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="q.ingest.fast", vhost="/ai-lab"}'
+        values: "5x16"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: DeadLettersArriving
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              reason: delivery_limit
+            exp_annotations:
+              summary: "The broker gave up on messages (delivery_limit)"
+              description: "A message was delivered too many times (a crash loop), could not be read, or expired. The job is failed with a reference and is listed in async_dead_letters; fix the cause, then replay it."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 8m
+        alertname: DeadLetterQueueNotDrained
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: DeadLetterQueueNotDrained
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+            exp_annotations:
+              summary: "1 dead letters have been waiting for 10 minutes"
+              description: "The relay records dead letters within seconds; ones that stay are not being consumed, so the relay is down or cannot reach PostgreSQL."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a message that cannot reach the broker for ten minutes stalls the outbox
+    interval: 1m
+    input_series:
+      - series: 'outbox_oldest_age_seconds{job="job-relay", instance="10.0.0.5:9465"}'
+        values: "0 60 120 180 240 300 360 420 480 540 600 660 720 780 840"
+      - series: 'outbox_oldest_age_seconds{job="job-relay", instance="10.0.0.6:9465"}'
+        values: "0x15" # the relay that is not the reconciler
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OutboxStalled
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: OutboxStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+            exp_annotations:
+              summary: "A dispatch message has been waiting 14m 0s to reach the broker"
+              description: "Accepted jobs are not being handed to workers. The relay is down, cannot reach RabbitMQ, or the broker is refusing publishes (a full queue, or a memory or disk alarm)."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: ordinary retry delays do not stall the outbox
+    interval: 1m
+    input_series:
+      - series: 'outbox_oldest_age_seconds{job="job-relay", instance="10.0.0.5:9465"}'
+        values: "0 100 200 300 0 100 200 300 0 100 200 300 0 100 200 300"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: OutboxStalled
+        exp_alerts: []
+
+  - name: sustained publish failures are reported with their cause
+    interval: 1m
+    input_series:
+      - series: 'relay_publish_failures_total{cause="backpressure"}'
+        values: "0+3x20"
+      - series: 'relay_publish_failures_total{cause="unroutable"}'
+        values: "0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: RelayPublishFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              cause: backpressure
+            exp_annotations:
+              summary: "The relay keeps failing to publish (backpressure)"
+              description: "backpressure: the queue is full. unroutable: the topology is missing (the relay redeclares it). broker_unavailable / unknown: the broker or the network. Jobs wait in PostgreSQL meanwhile."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a work queue near its limit is reported but the dead-letter queue is judged separately
+    interval: 1m
+    input_series:
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="q.ingest.fast", vhost="/ai-lab"}'
+        values: "9000x12"
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="q.dead", vhost="/ai-lab"}'
+        values: "9500x12"
+      - series: 'rabbitmq_detailed_queue_messages_ready{queue="q.eval.judge", vhost="/ai-lab"}'
+        values: "100x12"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: JobQueueNearFull
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+              queue: q.ingest.fast
+            exp_annotations:
+              summary: "Queue q.ingest.fast holds 9000 messages, near its 10000 limit"
+              description: "At the limit the broker refuses new messages and the relay holds them back (RelayPublishFailing); nothing is lost. Add workers."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a worker whose event loop stopped ticking is reported and a live one is not
+    interval: 1m
+    input_series:
+      - series: 'worker_last_loop_timestamp_seconds{worker="stuck-1", job="job-workers"}'
+        values: "0x10"
+      - series: 'worker_last_loop_timestamp_seconds{worker="fine-1", job="job-workers"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: WorkerEventLoopStalled
+        exp_alerts: [] # stale for a minute: still pending
+      - eval_time: 5m
+        alertname: WorkerEventLoopStalled
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+              worker: stuck-1
+              job: job-workers
+            exp_annotations:
+              summary: "Worker stuck-1 has not ticked for 5m 0s"
+              description: "Its event loop is blocked, so it cannot renew leases or acknowledge messages. It ends itself after 90 seconds and Docker restarts it; if this repeats, ContainerRestartLoop fires too."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a broker that stops answering fires RabbitMqDown without ScrapeTargetDown repeating it
+    interval: 1m
+    input_series:
+      - series: 'up{job="rabbitmq", instance="rabbitmq:15692"}'
+        values: "1 1 0 0 0 0 0 0"
+      - series: 'up{job="rabbitmq-queues", instance="rabbitmq:15692"}'
+        values: "1 1 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RabbitMqDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+              job: rabbitmq
+              instance: rabbitmq:15692
+            exp_annotations:
+              summary: RabbitMQ is not answering Prometheus
+              description: "Jobs are still accepted and wait in PostgreSQL; they reach workers again when the broker is back. `docker compose logs --tail 100 rabbitmq`. The relay and workers reconnect by themselves."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 7m
+        alertname: ScrapeTargetDown
+        exp_alerts: []
+
+  - name: a job worker that cannot be scraped is an ordinary scrape failure
+    interval: 1m
+    input_series:
+      - series: 'up{job="job-workers", service="worker-batch", instance="10.0.0.7:9464"}'
+        values: "1 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ScrapeTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: monitoring
+              job: job-workers
+              service: worker-batch
+              instance: 10.0.0.7:9464
+            exp_annotations:
+              summary: "Prometheus cannot scrape job-workers (10.0.0.7:9464)"
+              description: "Metrics for this target are missing, so its alerts cannot fire. If it is cadvisor on Docker Desktop, see the known gaps in docs/monitoring.md."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: publishers blocked by a memory or disk alarm are critical
+    interval: 1m
+    input_series:
+      - series: 'rabbitmq_alarms_memory_used_watermark{node="rabbit@rabbitmq"}'
+        values: "0 0 1 1 1 1 1"
+      - series: 'rabbitmq_alarms_free_disk_space_watermark{node="rabbit@rabbitmq"}'
+        values: "0 0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: RabbitMqAlarm
+        exp_alerts: [] # the first evaluation with the alarm: still pending
+      - eval_time: 4m
+        alertname: RabbitMqAlarm
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: jobs
+              node: rabbit@rabbitmq
+            exp_annotations:
+              summary: RabbitMQ has blocked publishers (memory or disk alarm)
+              description: "The broker refuses new messages until the alarm clears, so dispatch stalls (OutboxStalled follows). Memory: work is queued faster than it is taken. Disk: free space is below the limit in docker/rabbitmq/rabbitmq.conf."
+              runbook: docs/monitoring.md#alert-reference
+
+  # A canary (scripts/release.py canary ...)
+  - name: a canary that fails far more than the stable replicas raises CanaryErrorRateHigh, one that does not does not
+    interval: 1m
+    input_series:
+      # stable replicas: 10 requests per second, about 1% of them 5xx
+      - series: 'http_requests_total{replica="api", route="/chat", status="200", method="POST"}'
+        values: "0+594x40"
+      - series: 'http_requests_total{replica="api", route="/chat", status="500", method="POST"}'
+        values: "0+6x40"
+      # the canary: 1.5 requests per second, a third of them 5xx
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="200", method="POST"}'
+        values: "0+60x40"
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="500", method="POST"}'
+        values: "0+30x40"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: CanaryErrorRateHigh
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: CanaryErrorRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: release
+            exp_annotations:
+              summary: "The canary returns 5xx for 33.33% of its responses, more than the stable replicas"
+              description: "The new version fails more than the one it would replace. Take its traffic away now: `python scripts/release.py canary abort`, then read its log (`docker compose logs api-canary`) before trying again."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a canary as healthy as the stable replicas, or with almost no traffic, stays quiet
+    interval: 1m
+    input_series:
+      - series: 'http_requests_total{replica="api", route="/chat", status="200", method="POST"}'
+        values: "0+594x40"
+      - series: 'http_requests_total{replica="api", route="/chat", status="500", method="POST"}'
+        values: "0+6x40"
+      # as good as stable (1% 5xx) at 1 request per second
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="200", method="POST"}'
+        values: "0+59x40"
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="500", method="POST"}'
+        values: "0+1x40"
+      # another route of the same canary would be all errors but at a trickle: 0.02 requests per second
+      - series: 'http_requests_total{replica="api-canary", route="/rag/query", status="500", method="POST"}'
+        values: "0+0.5x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: CanaryErrorRateHigh
+        exp_alerts: []
+
+  - name: stable replicas with no 5xx at all must not hide a failing canary
+    interval: 1m
+    input_series:
+      # no 5xx series for the stable replicas: the comparison must still be evaluated
+      - series: 'http_requests_total{replica="api", route="/chat", status="200", method="POST"}'
+        values: "0+600x40"
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="200", method="POST"}'
+        values: "0+60x40"
+      - series: 'http_requests_total{replica="api-canary", route="/chat", status="500", method="POST"}'
+        values: "0+30x40"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: CanaryErrorRateHigh
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              layer: release
+            exp_annotations:
+              summary: "The canary returns 5xx for 33.33% of its responses, more than the stable replicas"
+              description: "The new version fails more than the one it would replace. Take its traffic away now: `python scripts/release.py canary abort`, then read its log (`docker compose logs api-canary`) before trying again."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a canary left running for a day raises CanaryLeftRunning
+    interval: 5m
+    input_series:
+      - series: 'up{job="api-canary", replica="api-canary"}'
+        values: "1x400"
+    alert_rule_test:
+      - eval_time: 23h
+        alertname: CanaryLeftRunning
+        exp_alerts: []
+      - eval_time: 25h
+        alertname: CanaryLeftRunning
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              layer: release
+            exp_annotations:
+              summary: "A canary replica has been running for over a day"
+              description: "A canary is meant to be short: promote it (`python scripts/release.py canary promote`) or remove it (`canary abort`). Left in place it keeps taking its share of traffic and holds a second version in production."
+              runbook: docs/monitoring.md#alert-reference
+
+  # ── inbox watcher ──────────────────────────────────────────────────────────
+  # The watcher sets the last-scan gauge to the wall clock after every completed scan. `time()` in a test is the
+  # evaluation time in seconds, so a series whose value equals its own timestamp is a watcher that keeps scanning.
+
+  - name: a watcher that keeps scanning is not reported as stalled
+    interval: 1m
+    input_series:
+      - series: "folder_watch_last_scan_timestamp_seconds"
+        values: "0 60 120 180 240 300 360 420 480 540 600"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: FolderWatcherStalled
+        exp_alerts: []
+
+  - name: a watcher whose scans stop is reported once the silence passes five minutes and two more
+    interval: 1m
+    input_series:
+      - series: "folder_watch_last_scan_timestamp_seconds"
+        values: "0 60 120 120 120 120 120 120 120 120 120 120 120"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: FolderWatcherStalled
+        exp_alerts: [] # five minutes of silence exactly: not above the threshold yet
+      - eval_time: 9m
+        alertname: FolderWatcherStalled
+        exp_alerts: [] # over the threshold, still inside `for`
+      - eval_time: 12m
+        alertname: FolderWatcherStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+            exp_annotations:
+              summary: "The inbox watcher has not completed a scan for 10m 0s"
+              description: "Files put in the inbox are not being queued. The process is up but its loop is stuck, or every scan fails (SeaweedFS or PostgreSQL unreachable, wrong storage keys). `docker compose logs --tail 100 folder-watcher`."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: files that wait half an hour without being queued are reported, a short wait is not
+    interval: 1m
+    input_series:
+      - series: "folder_watch_pending_files"
+        values: "2x40"
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: FolderWatcherBacklog
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: FolderWatcherBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              layer: jobs
+            exp_annotations:
+              summary: "2 inbox file(s) have waited over 30 minutes without being queued"
+              description: "Nothing is recorded for them, so each pass tries again. Usual causes: the organization is at JOBS_MAX_ACTIVE_PER_TENANT or job storage is full (the log says \"not accepted yet\"), or the object cannot be read. `docker compose logs --tail 100 folder-watcher`."
+              runbook: docs/monitoring.md#alert-reference
+
+  - name: a backlog that clears by itself is not reported
+    interval: 1m
+    input_series:
+      - series: "folder_watch_pending_files"
+        values: "2x10 0x40"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: FolderWatcherBacklog
+        exp_alerts: []
+
+  - name: a rejected file is reported while it is recent and is quiet before and after
+    interval: 1m
+    input_series:
+      - series: 'folder_watch_files_total{outcome="rejected"}'
+        values: "0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1"
+      - series: 'folder_watch_files_total{outcome="submitted"}'
+        values: "0+1x21"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: FolderWatcherRejectedFile
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: FolderWatcherRejectedFile
+        exp_alerts:
+          - exp_labels:
+              outcome: rejected
+              severity: info
+              layer: jobs
+            exp_annotations:
+              summary: "The inbox watcher rejected a file"
+              description: "An empty file, or one larger than RAG_MAX_FILE_BYTES, was put in the inbox. It is recorded as rejected and never retried; the log names it. Put a corrected file in its place (a new upload of the same name is looked at again)."
+              runbook: docs/monitoring.md#alert-reference
+      - eval_time: 21m
+        alertname: FolderWatcherRejectedFile
+        exp_alerts: []

@@ -1,0 +1,9 @@
+name: rewrite
+description: Rewrite a piece of text in a specified tone
+template: |
+  Rewrite the following text in a {tone} tone. Keep the meaning the same but adjust the style.
+
+  Original text:
+  {text}
+
+  Rewritten:

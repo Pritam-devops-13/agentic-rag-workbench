@@ -1,0 +1,96 @@
+{
+  "description": "A small fixed corpus and questions for the retrieval part of the quality gate. A chunk counts as relevant when it contains the marker phrase (case-insensitive), so the set survives changes to the chunker.",
+  "chunking": {
+    "strategy": "paragraph",
+    "chunk_size": 160,
+    "chunk_overlap": 0
+  },
+  "documents": [
+    {
+      "source": "refund_policy.md",
+      "text": "Refund policy. Customers may return any unused item within thirty days of delivery for a full refund to the original payment method.\n\nDigital goods such as licences and downloads are refundable only within fourteen days and only if the licence key has not been redeemed.\n\nItems damaged in transit are replaced free of charge. Photograph the damage and contact support within seven days of delivery.\n\nRefunds are issued within five business days after the returned item has been inspected at the warehouse."
+    },
+    {
+      "source": "shipping_policy.md",
+      "text": "Shipping policy. Standard delivery takes three to five business days within the country and is free for orders above fifty dollars.\n\nExpress delivery is available for a flat fee and arrives the next business day when ordered before noon.\n\nInternational shipments are handled by a courier partner and customs duties are paid by the recipient on arrival.\n\nTracking numbers are emailed as soon as the parcel leaves the warehouse and can be followed on the carrier website."
+    },
+    {
+      "source": "security_policy.md",
+      "text": "Security policy. Passwords must be at least fourteen characters long and are rotated every ninety days.\n\nMulti-factor authentication is mandatory for every employee account and for all administrator consoles.\n\nLost or stolen laptops must be reported to the security desk within one hour so the device can be wiped remotely.\n\nProduction credentials are stored in the vault and are never pasted into chat, tickets or source code."
+    },
+    {
+      "source": "expense_policy.md",
+      "text": "Expense policy. Employees are reimbursed for economy flights and standard hotel rooms booked through the travel portal.\n\nMeals while travelling are reimbursed up to sixty dollars per day and receipts are required for every claim above twenty dollars.\n\nExpense reports must be submitted within thirty days of the trip and are approved by the line manager before payment.\n\nClient entertainment needs prior written approval from the finance director and a list of attendees."
+    },
+    {
+      "source": "onboarding_guide.md",
+      "text": "Onboarding guide. New hires receive a laptop, a security badge and access to the company wiki on their first day.\n\nEvery new employee completes the data protection training within their first two weeks and signs the confidentiality agreement.\n\nA buddy from the same team answers questions during the first month and joins the weekly check-in with the manager.\n\nParking permits are issued by the facilities team and are valid for the main car park only."
+    },
+    {
+      "source": "data_retention.md",
+      "text": "Data retention. Customer support tickets are kept for three years and then permanently deleted.\n\nApplication logs are kept for ninety days. Audit logs that record who approved an action are kept for seven years.\n\nBackups are encrypted and retained for thirty-five days; restore drills run every quarter.\n\nA customer may request deletion of personal data and the request is completed within thirty days."
+    }
+  ],
+  "queries": [
+    {
+      "query": "How long do I have to return an unused item for a full refund?",
+      "relevant_marker": "within thirty days of delivery"
+    },
+    {
+      "query": "Can I get my money back for a software licence?",
+      "relevant_marker": "licence key has not been redeemed"
+    },
+    {
+      "query": "What should I do if my order arrived damaged?",
+      "relevant_marker": "photograph the damage"
+    },
+    {
+      "query": "How many days until the refund is paid out?",
+      "relevant_marker": "within five business days"
+    },
+    {
+      "query": "When is delivery free?",
+      "relevant_marker": "free for orders above fifty dollars"
+    },
+    {
+      "query": "How can I get a parcel the next day?",
+      "relevant_marker": "arrives the next business day"
+    },
+    {
+      "query": "Who pays customs duties on international orders?",
+      "relevant_marker": "customs duties are paid by the recipient"
+    },
+    {
+      "query": "How often must passwords be changed?",
+      "relevant_marker": "rotated every ninety days"
+    },
+    {
+      "query": "Is multi-factor authentication required?",
+      "relevant_marker": "multi-factor authentication is mandatory"
+    },
+    {
+      "query": "What do I do when my laptop is stolen?",
+      "relevant_marker": "reported to the security desk within one hour"
+    },
+    {
+      "query": "How much are meals reimbursed per day while travelling?",
+      "relevant_marker": "up to sixty dollars per day"
+    },
+    {
+      "query": "When do expense reports have to be submitted?",
+      "relevant_marker": "within thirty days of the trip"
+    },
+    {
+      "query": "What training must new employees finish?",
+      "relevant_marker": "data protection training"
+    },
+    {
+      "query": "How long are audit logs retained?",
+      "relevant_marker": "kept for seven years"
+    },
+    {
+      "query": "How fast is a personal data deletion request completed?",
+      "relevant_marker": "completed within thirty days"
+    }
+  ]
+}

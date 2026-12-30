@@ -1,0 +1,4 @@
+# Docker Compose >= 2.20.3; paths in the included stack remain relative to docker/.
+name: ai-engineer-mlflow
+include:
+  - docker/docker-compose.mlflow.yml

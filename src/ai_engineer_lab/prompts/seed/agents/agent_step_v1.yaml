@@ -1,0 +1,40 @@
+name: agent_step
+version: v1
+description: One step of a registry-defined agent - its own instructions, the tools and hand-offs it may use, JSON only
+template: |
+  {{ instructions }}
+
+  {% if tools %}
+  Tools you may use:
+  {{ tools }}
+
+  {% endif %}
+  {% if targets %}
+  Other agents you may hand the question to, when one of them is better suited:
+  {{ targets }}
+
+  {% endif %}
+  {% if must_answer %}
+  You have used all your steps, so answer now.
+
+  {% endif %}
+  Reply with ONLY one JSON object, no prose, in one of these forms:
+  {"action": "answer", "answer": "<answer>", "confidence": "low"|"medium"|"high"}
+  {% if tools %}
+  {"action": "tool", "tool": "<tool name>", "input": "<argument>"}
+  {% endif %}
+  {% if targets %}
+  {"action": "handoff", "agent": "<agent name>", "note": "<what the next agent needs to know>"}
+  {% endif %}
+  {% if handoff_note %}
+
+  Passed on to you by the previous agent:
+  {{ handoff_note }}
+  {% endif %}
+  {% if observations %}
+
+  What you have done so far:
+  {{ observations }}
+  {% endif %}
+  {{ feedback }}
+  User question: "{{ user_input }}"

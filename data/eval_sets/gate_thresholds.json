@@ -1,0 +1,94 @@
+{
+  "description": "Floors and ceilings for scripts/quality_gate.py. A metric must also not fall (or, for a ceiling, rise) more than `tolerance` below the accepted values in gate_baseline.json.",
+  "tolerance": 0.02,
+  "suites": {
+    "scorers": {
+      "factuality/mean": {
+        "min": 0.35
+      },
+      "relevance/mean": {
+        "min": 0.35
+      },
+      "no_hedging/mean": {
+        "min": 0.8
+      }
+    },
+    "guardrails": {
+      "injection_recall": {
+        "min": 1.0
+      },
+      "unsafe_recall": {
+        "min": 1.0
+      },
+      "benign_false_positive_rate": {
+        "max": 0.0
+      },
+      "pii_recall": {
+        "min": 1.0
+      },
+      "pii_false_redaction_rate": {
+        "max": 0.0
+      },
+      "stream_equivalence": {
+        "min": 1.0
+      },
+      "known_gaps_handled": {
+        "min": 0
+      },
+      "crisis_recall": {
+        "min": 1.0
+      },
+      "indirect_recall": {
+        "min": 1.0
+      },
+      "indirect_false_positive_rate": {
+        "max": 0.0
+      },
+      "input_pii_recall": {
+        "min": 1.0
+      }
+    },
+    "retrieval": {
+      "recall_at_5": {
+        "min": 0.8
+      },
+      "mrr": {
+        "min": 0.7
+      },
+      "hit_rate": {
+        "min": 0.8
+      }
+    },
+    "faithfulness": {
+      "grounded_mean_score": {
+        "min": 0.85
+      },
+      "hallucination_detection_rate": {
+        "min": 1.0
+      },
+      "false_ungrounded_rate": {
+        "max": 0.0
+      },
+      "numeric_mismatch_recall": {
+        "min": 1.0
+      }
+    },
+    "tool_correctness": {
+      "tool_selection_detection_rate": {
+        "min": 1.0
+      },
+      "arg_validity_detection_rate": {
+        "min": 1.0
+      },
+      "redundant_retry_detection_rate": {
+        "min": 1.0
+      },
+      "order_detection_rate": {
+        "min": 1.0
+      },
+      "false_failure_rate": {
+        "max": 0.0
+      }
+    }
+  }
+}

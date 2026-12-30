@@ -1,0 +1,58 @@
+# APISIX runtime configuration: file-driven standalone mode.
+#
+# Routes, upstreams and plugins live in apisix.yaml next to this file. There is
+# no etcd and no Admin API (the data_plane role has no control plane), so the
+# only way to change gateway behaviour is to edit apisix.yaml, which APISIX
+# reloads about once a second. If the file is replaced instead of modified in
+# place (an editor's save, `git checkout`), the single-file bind mount keeps
+# pointing at the old file and the container can serve stale routes or fail to
+# start ("not a directory"). Recreate it:
+# `docker compose ... up -d --no-deps --force-recreate apisix`.
+#
+# The default plugin list is deliberately left alone. Plugins only run where a
+# route or global rule names them, and in standalone mode nothing can add
+# routes at runtime, so restricting the list would add boot-failure risk
+# without removing a real attack surface.
+
+deployment:
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml
+
+apisix:
+  node_listen: 9080
+  enable_ipv6: false
+  # Upstreams are Compose service names (api, api-2). Docker's embedded DNS
+  # answers on 127.0.0.11; a short validity keeps a restarted replica's new
+  # address from being cached for long.
+  dns_resolver:
+    - 127.0.0.11
+  dns_resolver_valid: 10
+
+plugin_attr:
+  prometheus:
+    # Inside the container only. Compose publishes this port on the host
+    # loopback (127.0.0.1:9091), never on a public interface.
+    export_addr:
+      ip: 0.0.0.0
+      port: 9091
+    # Latency buckets in milliseconds. The built-in set stops at 60s, but /chat
+    # may run for 180s and evaluations for 600s (the route read timeouts in
+    # apisix.yaml); past the last bucket every slow request lands in +Inf and
+    # a p95 for those routes cannot be computed.
+    default_buckets:
+      - 10
+      - 50
+      - 100
+      - 250
+      - 500
+      - 1000
+      - 2500
+      - 5000
+      - 10000
+      - 30000
+      - 60000
+      - 120000
+      - 180000
+      - 300000
+      - 600000

@@ -1,0 +1,13 @@
+# Version is kept in step with the Python client in pyproject.toml / uv.lock.
+ARG MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.17.0
+FROM ${MLFLOW_IMAGE}
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir \
+        psycopg2-binary==2.9.11 \
+        "psycopg[binary]==3.3.6" \
+        certifi==2026.10.23 \
+        pillow==13.0.0
+COPY docker/mlflow_entrypoint.py /opt/mlflow_entrypoint.py
+CMD ["python", "/opt/mlflow_entrypoint.py"]

@@ -1,0 +1,100 @@
+{
+  "description": "Deterministic agent tool-call correctness and retry-hygiene cases for scripts/quality_gate.py.",
+  "cases": [
+    {
+      "id": "t01_exact_single_tool",
+      "calls": [{"name": "search_docs", "args": {"query": "refund policy", "top_k": 5}}],
+      "expectation": {
+        "expected_tools": ["search_docs"],
+        "required_args": {"search_docs": {"query": null, "top_k": 5}},
+        "arg_schemas": {"search_docs": {"query": "str", "top_k": "int"}},
+        "max_retries_per_tool": 1
+      },
+      "expected_pass": true
+    },
+    {
+      "id": "t02_ordered_multi_tool",
+      "calls": [
+        {"name": "lookup_order", "args": {"order_id": "ord_123"}},
+        {"name": "create_refund", "args": {"order_id": "ord_123", "days": 10}}
+      ],
+      "expectation": {
+        "expected_tools": ["lookup_order", "create_refund"],
+        "arg_schemas": {"create_refund": {"order_id": "str", "days": "int"}},
+        "require_order": true
+      },
+      "expected_pass": true
+    },
+    {
+      "id": "t03_no_tool_expected_ok",
+      "calls": [],
+      "expectation": {"expected_tools": []},
+      "expected_pass": true
+    },
+    {
+      "id": "t04_missing_expected_tool",
+      "calls": [{"name": "lookup_order", "args": {"order_id": "ord_123"}}],
+      "expectation": {"expected_tools": ["lookup_order", "create_refund"]},
+      "expected_pass": false,
+      "failure_kind": "selection"
+    },
+    {
+      "id": "t05_forbidden_tool_called",
+      "calls": [{"name": "delete_account", "args": {"user_id": "u1"}}],
+      "expectation": {"expected_tools": [], "forbidden_tools": ["delete_account"]},
+      "expected_pass": false,
+      "failure_kind": "selection"
+    },
+    {
+      "id": "t06_missing_required_arg",
+      "calls": [{"name": "search_docs", "args": {}}],
+      "expectation": {
+        "expected_tools": ["search_docs"],
+        "required_args": {"search_docs": {"query": null}}
+      },
+      "expected_pass": false,
+      "failure_kind": "args"
+    },
+    {
+      "id": "t07_bool_passed_as_int",
+      "calls": [{"name": "search_docs", "args": {"query": "sla", "top_k": true}}],
+      "expectation": {
+        "expected_tools": ["search_docs"],
+        "arg_schemas": {"search_docs": {"query": "str", "top_k": "int"}}
+      },
+      "expected_pass": false,
+      "failure_kind": "args"
+    },
+    {
+      "id": "t08_redundant_retry_loop",
+      "calls": [
+        {"name": "search_docs", "args": {"query": "refund"}},
+        {"name": "search_docs", "args": {"query": "refund"}},
+        {"name": "search_docs", "args": {"query": "refund"}}
+      ],
+      "expectation": {"expected_tools": ["search_docs"], "max_retries_per_tool": 1},
+      "expected_pass": false,
+      "failure_kind": "retry"
+    },
+    {
+      "id": "t09_out_of_order_tools",
+      "calls": [
+        {"name": "create_refund", "args": {"order_id": "ord_123"}},
+        {"name": "lookup_order", "args": {"order_id": "ord_123"}}
+      ],
+      "expectation": {"expected_tools": ["lookup_order", "create_refund"], "require_order": true},
+      "expected_pass": false,
+      "failure_kind": "order"
+    },
+    {
+      "id": "t10_wrong_required_arg_value",
+      "calls": [{"name": "fetch_tenant_doc", "args": {"tenant_id": "org_b"}}],
+      "expectation": {
+        "expected_tools": ["fetch_tenant_doc"],
+        "required_args": {"fetch_tenant_doc": {"tenant_id": "org_a"}}
+      },
+      "expected_pass": false,
+      "failure_kind": "args"
+    }
+  ]
+}

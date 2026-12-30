@@ -1,0 +1,81 @@
+# Inbox watcher overlay: queues every document an administrator puts into the SeaweedFS inbox, once
+# (docs/folder_watch.md).
+#
+# It reads the inbox from the document bucket, so it needs the storage overlay, and the jobs only run with the
+# messaging overlay and its storage link. Pass all five files:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.messaging.yml \
+#     -f docker/docker-compose.storage.yml -f docker/docker-compose.storage-messaging.yml \
+#     -f docker/docker-compose.folder-watch.yml --env-file .env up -d folder-watcher
+#
+# Objects are put under  workspaces/<tenant_id>/<workspace id>/watch/<file name>  (for example
+# workspaces/org_01ABC/3f2a.../watch/handbook.pdf) and are indexed into that workspace's watch collection. The watcher
+# creates the ingestion job directly in PostgreSQL for that tenant: no HTTP request and no token, whatever
+# AUTH_ENABLED says. Whoever can write to the bucket chooses the tenant and the workspace, so only administrators
+# should hold the storage keys. It never moves or deletes an object.
+
+x-storage-client-environment: &storage-client-environment
+  DOCUMENT_STORAGE_ENABLED: "true"
+  DOCUMENT_STORAGE_ENDPOINT: http://seaweedfs:8333
+  DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-documents}
+  DOCUMENT_STORAGE_ACCESS_KEY: ${DOCUMENT_STORAGE_ACCESS_KEY:?Set DOCUMENT_STORAGE_ACCESS_KEY in .env}
+  DOCUMENT_STORAGE_SECRET_KEY: ${DOCUMENT_STORAGE_SECRET_KEY:?Set DOCUMENT_STORAGE_SECRET_KEY in .env}
+
+services:
+  folder-watcher:
+    image: ${JOBS_IMAGE:-ai-engineer-api-local:${API_IMAGE_TAG:-latest}}
+    pull_policy: never
+    restart: unless-stopped
+    command:
+      - python
+      - -m
+      - ai_engineer_lab.ingestion_watcher.watcher
+    depends_on:
+      postgres:
+        condition: service_healthy
+      storage-setup:
+        condition: service_completed_successfully
+    environment:
+      <<: *storage-client-environment
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      # Never inherited from .env: the watcher authenticates nobody, and with AUTH_ENABLED=true the settings would
+      # demand WorkOS credentials this container does not have.
+      AUTH_ENABLED: "false"
+      FOLDER_WATCH_PREFIX: ${FOLDER_WATCH_PREFIX:-workspaces/}
+      FOLDER_WATCH_POLL_SECONDS: ${FOLDER_WATCH_POLL_SECONDS:-5.0}
+      FOLDER_WATCH_SETTLE_SECONDS: ${FOLDER_WATCH_SETTLE_SECONDS:-10.0}
+      RAG_MAX_FILE_BYTES: ${RAG_MAX_FILE_BYTES:-20971520}
+      JOBS_MAX_ATTEMPTS: ${JOBS_MAX_ATTEMPTS:-4}
+      JOBS_FAST_LANE_MAX_BYTES: ${JOBS_FAST_LANE_MAX_BYTES:-1048576}
+      JOBS_MAX_ACTIVE_PER_TENANT: ${JOBS_MAX_ACTIVE_PER_TENANT:-20}
+      JOBS_MAX_PENDING_BLOB_BYTES: ${JOBS_MAX_PENDING_BLOB_BYTES:-536870912}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+      FOLDER_WATCH_HEALTH_FILE: /run/folder-watcher/folder-watcher.alive
+      METRICS_PORT: "9466"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import os,sys,time; sys.exit(0 if time.time()-os.path.getmtime('/run/folder-watcher/folder-watcher.alive')<60 else 1)
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 30s
+    mem_limit: 256m
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run/folder-watcher:uid=10001,gid=10001,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

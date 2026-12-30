@@ -1,0 +1,24 @@
+# Tuning for failure-injection runs, layered over the real overlay. Shorter timers so that recovery (a lease
+# expiring, a lost message being republished) happens in seconds instead of minutes, and the test job types
+# switched on. Nothing here changes behaviour, only how long it takes.
+x-fast: &fast
+  JOBS_ENABLE_TEST_HANDLERS: "true"
+  JOBS_LEASE_SECONDS: "10"
+  JOBS_HEARTBEAT_SECONDS: "2"
+  JOBS_RETRY_BASE_SECONDS: "1"
+  JOBS_RETRY_CAP_SECONDS: "5"
+  JOBS_STALE_QUEUED_SECONDS: "20"
+
+services:
+  job-relay:
+    environment:
+      <<: *fast
+  worker-interactive:
+    environment:
+      <<: *fast
+  worker-batch:
+    environment:
+      <<: *fast
+  worker-eval:
+    environment:
+      <<: *fast

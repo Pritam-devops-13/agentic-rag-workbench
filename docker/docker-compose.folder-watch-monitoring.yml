@@ -1,0 +1,15 @@
+# Connects the inbox watcher to the monitoring overlay: Prometheus scrapes it, and the FolderWatcher* alerts
+# (docker/prometheus/rules/alerts.yml) have something to read. Use it only with the monitoring overlay and the
+# watcher's own overlay, which needs the messaging and storage overlays too, so pass every file:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.monitoring.yml \
+#     -f docker/docker-compose.messaging.yml -f docker/docker-compose.storage.yml \
+#     -f docker/docker-compose.storage-messaging.yml -f docker/docker-compose.folder-watch.yml \
+#     -f docker/docker-compose.folder-watch-monitoring.yml --env-file .env up -d
+#
+# Without this file Prometheus does not know the watcher exists. With it but without the watcher, ScrapeTargetDown
+# reports the missing target.
+services:
+  prometheus:
+    volumes:
+      - ./prometheus/scrape.d/folder-watch.yml:/etc/prometheus/scrape.d/folder-watch.yml:ro

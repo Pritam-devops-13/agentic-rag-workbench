@@ -1,0 +1,8 @@
+# A backup holds user data, encrypted gateway secrets and traces. Never commit one.
+archives/
+*.dump
+*.tar.gz
+globals.sql
+env.copy
+SHA256SUMS
+manifest.txt

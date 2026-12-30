@@ -1,0 +1,15 @@
+apiVersion: 1
+
+providers:
+  - name: ai-engineer-lab
+    orgId: 1
+    folder: AI Platform
+    type: file
+    # The JSON files are the source of truth and the mount is read-only: to change
+    # a dashboard, edit a copy in the UI, export its JSON, and replace the file
+    # under docker/grafana/dashboards/.
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards

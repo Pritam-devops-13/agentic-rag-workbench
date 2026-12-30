@@ -1,0 +1,130 @@
+# Storage overlay: SeaweedFS keeps the original file of every document version (docs/document_versioning.md).
+#
+# Merged onto the main stack, so always pass both files:
+#
+#   docker compose -f docker/docker-compose.mlflow.yml -f docker/docker-compose.storage.yml \
+#     --env-file .env up -d --build
+#
+# With background jobs as well, add docker-compose.messaging.yml AND docker-compose.storage-messaging.yml (it lets
+# the ingestion workers store originals too).
+#
+# What it adds:
+#   api, api-2      (existing) store each upload's original and serve old versions for download
+#   seaweedfs       one-node SeaweedFS (master, volume, filer and S3 gateway). Its filer UI is published on loopback
+#   storage-setup   one-shot: creates the bucket and proves the app identity can do exactly its job (scripts/storage_setup.py)
+#
+# Without this overlay versions, hashes, history, draft/publish/rollback and as-of queries all still work; only the
+# original files are not kept (download answers 404).
+#
+# Keys are required, with no defaults, and must be hex (they are written into SeaweedFS's identities file).
+# Generate each with:  openssl rand -hex 20
+
+x-storage-client-environment: &storage-client-environment
+  DOCUMENT_STORAGE_ENABLED: "true"
+  DOCUMENT_STORAGE_ENDPOINT: http://seaweedfs:8333
+  DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-documents}
+  DOCUMENT_STORAGE_ACCESS_KEY: ${DOCUMENT_STORAGE_ACCESS_KEY:?Set DOCUMENT_STORAGE_ACCESS_KEY in .env}
+  DOCUMENT_STORAGE_SECRET_KEY: ${DOCUMENT_STORAGE_SECRET_KEY:?Set DOCUMENT_STORAGE_SECRET_KEY in .env}
+
+services:
+  api:
+    environment: *storage-client-environment
+    depends_on:
+      storage-setup:
+        condition: service_completed_successfully
+
+  api-2:
+    environment: *storage-client-environment
+    depends_on:
+      storage-setup:
+        condition: service_completed_successfully
+
+  seaweedfs:
+    # Pinned, with the version the design was measured against (docs/document_versioning.md). Upgrade deliberately.
+    image: chrislusf/seaweedfs:4.48
+    restart: unless-stopped
+    environment:
+      SEAWEEDFS_ADMIN_ACCESS_KEY: ${SEAWEEDFS_ADMIN_ACCESS_KEY:?Set SEAWEEDFS_ADMIN_ACCESS_KEY in .env}
+      SEAWEEDFS_ADMIN_SECRET_KEY: ${SEAWEEDFS_ADMIN_SECRET_KEY:?Set SEAWEEDFS_ADMIN_SECRET_KEY in .env}
+      DOCUMENT_STORAGE_ACCESS_KEY: ${DOCUMENT_STORAGE_ACCESS_KEY:?Set DOCUMENT_STORAGE_ACCESS_KEY in .env}
+      DOCUMENT_STORAGE_SECRET_KEY: ${DOCUMENT_STORAGE_SECRET_KEY:?Set DOCUMENT_STORAGE_SECRET_KEY in .env}
+      DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-documents}
+    # Two identities: an administrator (bucket creation, used only by storage-setup) and the application, limited
+    # to reading, writing and listing its one bucket. The file is written to a tmpfs at start, never to disk.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        for v in SEAWEEDFS_ADMIN_ACCESS_KEY SEAWEEDFS_ADMIN_SECRET_KEY DOCUMENT_STORAGE_ACCESS_KEY DOCUMENT_STORAGE_SECRET_KEY; do
+          value=$$(printenv "$$v" || true)
+          case "$$value" in *[!0-9a-f]*|"") echo "$$v must be lowercase hex (openssl rand -hex 20)" >&2; exit 64;; esac
+        done
+        case "$$DOCUMENT_STORAGE_BUCKET" in *[!a-z0-9-]*|"") echo "DOCUMENT_STORAGE_BUCKET must be [a-z0-9-]" >&2; exit 64;; esac
+        umask 077
+        cat > /run/seaweedfs/s3.json <<EOF
+        {"identities": [
+          {"name": "admin", "credentials": [{"accessKey": "$$SEAWEEDFS_ADMIN_ACCESS_KEY", "secretKey": "$$SEAWEEDFS_ADMIN_SECRET_KEY"}],
+           "actions": ["Admin", "Read", "Write", "List", "Tagging"]},
+          {"name": "app", "credentials": [{"accessKey": "$$DOCUMENT_STORAGE_ACCESS_KEY", "secretKey": "$$DOCUMENT_STORAGE_SECRET_KEY"}],
+           "actions": ["Read:$$DOCUMENT_STORAGE_BUCKET", "Write:$$DOCUMENT_STORAGE_BUCKET", "List:$$DOCUMENT_STORAGE_BUCKET"]}
+        ]}
+        EOF
+        exec weed server -dir=/data -s3 -s3.config=/run/seaweedfs/s3.json -metricsPort=9327 \
+          -master.volumeSizeLimitMB=1024 -volume.max=0
+    # The image's own unprivileged user, which owns /data: nothing in this container runs as root.
+    user: "1000:1000"
+    volumes:
+      - seaweedfs_data:/data
+    ports:
+      - "127.0.0.1:${SEAWEEDFS_FILER_PORT:-8888}:8888"
+    tmpfs:
+      - /run/seaweedfs:uid=1000,gid=1000,mode=0700
+    mem_limit: 1g
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      # The S3 port accepts connections a few seconds before it answers them: probe for an HTTP answer (an
+      # anonymous request is refused with 403, which is an answer).
+      test:
+        - CMD-SHELL
+        - wget -q -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q 'HTTP/'
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  storage-setup:
+    # Runs once per `up` and exits: creates the bucket, then reads the store back and fails unless the app identity
+    # can store, read and delete there, cannot create buckets, and writes are once-only with verified checksums.
+    image: ${JOBS_IMAGE:-ai-engineer-api-local:${API_IMAGE_TAG:-latest}}
+    pull_policy: never
+    restart: "no"
+    command:
+      - python
+      - scripts/storage_setup.py
+    depends_on:
+      seaweedfs:
+        condition: service_healthy
+    environment:
+      DOCUMENT_STORAGE_ENDPOINT: http://seaweedfs:8333
+      DOCUMENT_STORAGE_BUCKET: ${DOCUMENT_STORAGE_BUCKET:-documents}
+      SEAWEEDFS_ADMIN_ACCESS_KEY: ${SEAWEEDFS_ADMIN_ACCESS_KEY:?Set SEAWEEDFS_ADMIN_ACCESS_KEY in .env}
+      SEAWEEDFS_ADMIN_SECRET_KEY: ${SEAWEEDFS_ADMIN_SECRET_KEY:?Set SEAWEEDFS_ADMIN_SECRET_KEY in .env}
+      DOCUMENT_STORAGE_ACCESS_KEY: ${DOCUMENT_STORAGE_ACCESS_KEY:?Set DOCUMENT_STORAGE_ACCESS_KEY in .env}
+      DOCUMENT_STORAGE_SECRET_KEY: ${DOCUMENT_STORAGE_SECRET_KEY:?Set DOCUMENT_STORAGE_SECRET_KEY in .env}
+    healthcheck:
+      disable: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  seaweedfs_data:

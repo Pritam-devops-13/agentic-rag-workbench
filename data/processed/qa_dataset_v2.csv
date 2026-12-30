@@ -1,0 +1,11 @@
+id,version,question,expected_answer,category,difficulty,question_word_count,answer_word_count
+q001,v2,What is MLflow?,"MLflow is an open-source platform for managing the machine learning lifecycle, including experimentation, reproducibility, and deployment.",mlflow,easy,3,16
+q002,v2,What does MLflow tracking log?,"MLflow tracking logs parameters, metrics, tags, and artifacts for each run.",mlflow,easy,5,11
+q003,v2,What is a LangGraph node?,"A LangGraph node is a Python function or callable that receives the graph state, performs some action, and returns an updated state.",langgraph,medium,5,22
+q004,v2,How does LangGraph handle state?,"LangGraph uses a typed state dictionary that is passed between nodes. Each node can read from and write to the state, with reducers controlling how values are merged.",langgraph,medium,5,28
+q005,v2,What is the difference between an MLflow run and an experiment?,"An experiment is a named collection of runs. A run is a single execution that logs parameters, metrics, and artifacts under a specific experiment.",mlflow,easy,11,24
+q006,v2,What is RAG?,RAG stands for Retrieval-Augmented Generation. It combines a retrieval system that fetches relevant documents with a generative model that uses those documents to produce answers.,rag,medium,3,25
+q007,v2,How do you log a metric in MLflow?,"Use mlflow.log_metric('metric_name', value) inside an active run context started with mlflow.start_run().",mlflow,easy,8,11
+q008,v2,What is a LangGraph edge?,A LangGraph edge connects two nodes and determines the flow of execution. Conditional edges use a routing function to decide which node to call next.,langgraph,medium,5,25
+q009,v2,What is vector similarity search?,Vector similarity search finds the most semantically similar items by computing distances (e.g. cosine similarity) between embedding vectors in a high-dimensional space.,rag,hard,5,22
+q010,v2,What is an MLflow artifact?,"An artifact is any file or directory logged during a run, such as model weights, plots, datasets, or text files. Artifacts are stored in the artifact store.",mlflow,easy,5,27

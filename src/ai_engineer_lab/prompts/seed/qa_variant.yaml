@@ -1,0 +1,8 @@
+name: qa_variant
+description: Answer a question with more detail and explanation
+template: |
+  Please answer the following question in detail with explanation.
+
+  Question: {question}
+
+  Detailed Answer:

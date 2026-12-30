@@ -1,0 +1,449 @@
+name: ai-engineer-mlflow
+
+# Traffic flow: client -> apisix (the only public port) -> api / api-2 (internal
+# only) -> mlflow gateway -> Ollama. Redis, Postgres and MLflow are published on
+# the host loopback only, so nothing can reach them (or the model gateway they
+# front) from another machine.
+#
+# Run with:  docker compose -f docker/docker-compose.mlflow.yml --env-file .env up -d --build
+
+# Both API replicas share one definition. The per-replica difference is only
+# API_INSTANCE_NAME, which the API returns as X-Served-By so replica balancing
+# and failover are visible from outside.
+x-api-environment: &api-environment
+  ENVIRONMENT: ${ENVIRONMENT:-local}
+  DATA_DIR: ${DATA_DIR:-data}
+  SCHEMA_WARMUP_ON_STARTUP: ${SCHEMA_WARMUP_ON_STARTUP:-true}
+  AUTHZ_LOG_ALLOWS: ${AUTHZ_LOG_ALLOWS:-false}
+  CORS_ALLOW_ORIGINS: '${CORS_ALLOW_ORIGINS:-["*"]}'
+  BETTERSTACK_SOURCE_TOKEN: ${BETTERSTACK_SOURCE_TOKEN:-}
+  BETTERSTACK_INGESTING_HOST: ${BETTERSTACK_INGESTING_HOST:-}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+  SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+  SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+  # The API talks to Ollama only through MLflow's OpenAI-compatible gateway.
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:1b}
+  LLM_BASE_URL: http://mlflow:5000/gateway/mlflow/v1
+  LLM_API_KEY: ${LLM_API_KEY:-mlflow-gateway}
+  # Blank (unset) means: follow LLM_GATEWAY_ENDPOINTS, else the one local Ollama endpoint (core/config.py). The list holds names of key
+  # variables, never keys, so every container may have it; only app-init is given the keys.
+  LLM_MODEL: ${LLM_MODEL:-}
+  LLM_ENDPOINTS: '${LLM_ENDPOINTS:-}'
+  LLM_GATEWAY_ENDPOINTS: '${LLM_GATEWAY_ENDPOINTS:-[]}'
+  LLM_GATEWAY_WORKSPACE: ${LLM_GATEWAY_WORKSPACE:-default}
+  LLM_GATEWAY_TRACING: ${LLM_GATEWAY_TRACING:-}
+  LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-180}
+  # How the model client retries a failed attempt and when it leaves a model that keeps failing alone (core/config.py,
+  # clients/provider_health.py). The containers read no .env of their own: a setting not named here keeps its default.
+  LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
+  LLM_BREAKER_FAILURES: ${LLM_BREAKER_FAILURES:-5}
+  LLM_BREAKER_OPEN_SECONDS: ${LLM_BREAKER_OPEN_SECONDS:-30.0}
+  LLM_ROUTER_MODEL: ${LLM_ROUTER_MODEL:-}
+  LLM_TOOL_MODEL: ${LLM_TOOL_MODEL:-}
+  LLM_CODE_MODEL: ${LLM_CODE_MODEL:-}
+  LLM_GENERAL_MODEL: ${LLM_GENERAL_MODEL:-}
+  CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-3600}
+  SEMANTIC_CACHE_THRESHOLD: ${SEMANTIC_CACHE_THRESHOLD:-0.92}
+  RAG_AUTO_PUBLISH: ${RAG_AUTO_PUBLISH:-true}
+  REDIS_URL: redis://redis:6379/0
+  # The per-user budgets, the organization quotas and the running-request records live in their own Redis, which never
+  # evicts (redis-state below). REDIS_URL's is a cache and may drop any key when it is full; a dropped counter is a budget
+  # that starts again from zero.
+  REDIS_STATE_URL: redis://redis-state:6379/0
+  # How the limiter treats Redis (core/config.py): a call that takes longer than this fails open, and after a failure Redis
+  # is left alone for the retry time instead of being waited on by every request.
+  REDIS_TIMEOUT_SECONDS: ${REDIS_TIMEOUT_SECONDS:-1.0}
+  REDIS_RETRY_SECONDS: ${REDIS_RETRY_SECONDS:-5.0}
+  # Compose service name + internal port — not the host-mapped 5433/tcp
+  # used to reach Postgres from outside this network.
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+  POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  # Export each trace in the thread that ended it. MLflow's default background exporter picks
+  # the workspace up from a process-wide variable at export time, which could be another
+  # organization's by then; in the ending thread it is the right organization's.
+  MLFLOW_ENABLE_ASYNC_TRACE_LOGGING: "false"
+  AUTH_ENABLED: ${AUTH_ENABLED:-true}
+  WORKOS_API_KEY: ${WORKOS_API_KEY:-}
+  WORKOS_CLIENT_ID: ${WORKOS_CLIENT_ID:-}
+  WORKOS_COOKIE_PASSWORD: ${WORKOS_COOKIE_PASSWORD:-}
+  WORKOS_ISSUER: ${WORKOS_ISSUER:-https://api.workos.com}
+  WORKOS_AUDIENCE: ${WORKOS_AUDIENCE:-}
+  # Browsers and the Next.js UI reach the API through the gateway, so auth URLs
+  # use the gateway's public port, not the replicas' internal 8001. The
+  # redirect URI must match the one registered in the WorkOS dashboard.
+  WORKOS_REDIRECT_URI: ${WORKOS_REDIRECT_URI:-http://localhost:8000/auth/callback}
+  AUTH_API_URL: ${AUTH_API_URL:-http://localhost:8000}
+  AUTH_RETURN_URLS: '${AUTH_RETURN_URLS:-["http://localhost:3000/app","http://localhost:3000/app/chat","http://localhost:3000/app/documents"]}'
+  AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+  AUTH_SESSION_SECONDS: ${AUTH_SESSION_SECONDS:-28800}
+  WORKOS_ORGANIZATION_ID: ${WORKOS_ORGANIZATION_ID:-}
+  # Sharing a saved conversation with colleagues and groups (docs/conversation_sharing.md). Off unless set: the containers
+  # read no .env of their own, so a value in .env has no effect until it is named here.
+  CONVERSATION_SHARING_ENABLED: ${CONVERSATION_SHARING_ENABLED:-false}
+  CONVERSATION_MAX_SHARES: ${CONVERSATION_MAX_SHARES:-20}
+  WORKOS_AUTHZ_TIMEOUT_SECONDS: ${WORKOS_AUTHZ_TIMEOUT_SECONDS:-5}
+  # Workspaces, collections, channels and workspace agents (docs/access_requests.md). Off unless set: without it every
+  # one of those routes answers "not enabled".
+  WORKSPACES_ENABLED: ${WORKSPACES_ENABLED:-false}
+  PLATFORM_ORG_ID: ${PLATFORM_ORG_ID:-}
+  PLATFORM_SUPERVISORS: ${PLATFORM_SUPERVISORS:-[]}
+  RAG_MAX_FILE_BYTES: ${RAG_MAX_FILE_BYTES:-20971520}
+  RAG_MAX_EXTRACTED_CHARS: ${RAG_MAX_EXTRACTED_CHARS:-2000000}
+  RAG_CHUNK_SIZE: ${RAG_CHUNK_SIZE:-1200}
+  RAG_CHUNK_OVERLAP: ${RAG_CHUNK_OVERLAP:-150}
+  RAG_TOP_K: ${RAG_TOP_K:-5}
+  # Saved conversations (docs/chat_history.md) and the prices that put a cost on each answer. The containers read no
+  # .env of their own: a setting that is not named here keeps its default whatever .env says.
+  CHAT_HISTORY_REDACT_STORED: ${CHAT_HISTORY_REDACT_STORED:-false}
+  CHAT_HISTORY_RETENTION_DAYS: ${CHAT_HISTORY_RETENTION_DAYS:-90}
+  CHAT_HISTORY_MAX_MESSAGES: ${CHAT_HISTORY_MAX_MESSAGES:-400}
+  CHAT_HISTORY_MAX_MESSAGE_CHARS: ${CHAT_HISTORY_MAX_MESSAGE_CHARS:-20000}
+  CHAT_HISTORY_AGENT_MESSAGES: ${CHAT_HISTORY_AGENT_MESSAGES:-6}
+  CHAT_HISTORY_AGENT_CHARS: ${CHAT_HISTORY_AGENT_CHARS:-6000}
+  # A model-written title for each new conversation (the opening question is the title until it arrives).
+  CHAT_TITLE_GENERATION: ${CHAT_TITLE_GENERATION:-true}
+  CHAT_TITLE_MODEL: ${CHAT_TITLE_MODEL:-}
+  LLM_PRICING: '${LLM_PRICING:-{}}'
+  LLM_MIN_OUTPUT_TOKENS: '${LLM_MIN_OUTPUT_TOKENS:-{}}'
+  # Guardrails and quotas (docs/guardrails.md): what is refused or redacted, each person's daily token budget, and
+  # what each organization shares on top of it (0 = no limit).
+  GUARDRAILS_MODE: ${GUARDRAILS_MODE:-enforce}
+  GUARDRAILS_OUTPUT_PII: ${GUARDRAILS_OUTPUT_PII:-redact}
+  # The same for what a person sends: PII and secrets are replaced before any model sees them ("allow" sends them as typed).
+  GUARDRAILS_INPUT_PII: ${GUARDRAILS_INPUT_PII:-redact}
+  # What a person who writes about harming themselves is shown (blank: the built-in message with emergency and helpline pointers).
+  GUARDRAILS_CRISIS_MESSAGE: ${GUARDRAILS_CRISIS_MESSAGE:-}
+  # Subjects refused outright, even when the question only asks about them: terrorism, explosives, profanity (a request for vulgar
+  # language). "none" allows every subject.
+  GUARDRAILS_BLOCKED_TOPICS: ${GUARDRAILS_BLOCKED_TOPICS:-terrorism,explosives,profanity}
+  # Web search (docs/web_search.md): the most searches one question makes, how long a search call may take, and how often one agent
+  # run may use the web search tool. Which models may search is set on their LLM_GATEWAY_ENDPOINTS entry.
+  # false switches web search off for everyone; a supervisor can also switch it at run time (PUT /platform/switches/web-search).
+  WEB_SEARCH_ENABLED: ${WEB_SEARCH_ENABLED:-true}
+  WEB_SEARCH_MAX_USES: ${WEB_SEARCH_MAX_USES:-3}
+  WEB_SEARCH_TIMEOUT_SECONDS: ${WEB_SEARCH_TIMEOUT_SECONDS:-60}
+  WEB_SEARCH_MAX_PER_RUN: ${WEB_SEARCH_MAX_PER_RUN:-3}
+  # The only sites a search may use (bare domains, comma separated). Blank: any site.
+  WEB_SEARCH_ALLOWED_DOMAINS: ${WEB_SEARCH_ALLOWED_DOMAINS:-}
+  DAILY_TOKEN_BUDGET: ${DAILY_TOKEN_BUDGET:-100000}
+  # What a request that is still running is assumed to cost, for the ones arriving beside it (0 = ignore running requests),
+  # how many model requests one person may have running (0 = no limit; keep it below the gateway's concurrency caps in
+  # docker/apisix/apisix.yaml), how long a record of a running request outlives a crashed process, and how many agent
+  # runs one API process streams at once.
+  BUDGET_RESERVE_TOKENS: ${BUDGET_RESERVE_TOKENS:-4000}
+  USER_MAX_CONCURRENT_REQUESTS: ${USER_MAX_CONCURRENT_REQUESTS:-2}
+  INFLIGHT_TTL_SECONDS: ${INFLIGHT_TTL_SECONDS:-300}
+  INFLIGHT_MAX_SECONDS: ${INFLIGHT_MAX_SECONDS:-3600}
+  AGENT_STREAM_MAX_CONCURRENCY: ${AGENT_STREAM_MAX_CONCURRENCY:-8}
+  AGENT_RUN_DEADLINE_SECONDS: ${AGENT_RUN_DEADLINE_SECONDS:-300}
+  AGENT_POLICY_TTL_SECONDS: ${AGENT_POLICY_TTL_SECONDS:-15}
+  AGENT_RUN_TOKEN_BUDGET: ${AGENT_RUN_TOKEN_BUDGET:-50000}
+  AGENT_OUTPUT_ESTIMATE_TOKENS: ${AGENT_OUTPUT_ESTIMATE_TOKENS:-1024}
+  AGENT_PROMOTION_GATE: ${AGENT_PROMOTION_GATE:-warn}
+  AGENT_GATE_MIN_SCORE: ${AGENT_GATE_MIN_SCORE:-0.6}
+  AGENT_GATE_MAX_DROP: ${AGENT_GATE_MAX_DROP:-0.05}
+  AGENT_GATE_MIN_QUESTIONS: ${AGENT_GATE_MIN_QUESTIONS:-5}
+  PROMPT_PROMOTION_DATASETS: '${PROMPT_PROMOTION_DATASETS:-{}}'
+  PROMPT_DRIFT_JUDGE_MODEL: ${PROMPT_DRIFT_JUDGE_MODEL:-}
+  PROMPT_DRIFT_MIN_SCORE: ${PROMPT_DRIFT_MIN_SCORE:-0.6}
+  PROMPT_DRIFT_MAX_DROP: ${PROMPT_DRIFT_MAX_DROP:-0.05}
+  PROMPT_DRIFT_MIN_CASES: ${PROMPT_DRIFT_MIN_CASES:-5}
+  PROMPT_DRIFT_MAX_CASES: ${PROMPT_DRIFT_MAX_CASES:-100}
+  TENANT_DAILY_TOKEN_QUOTA: ${TENANT_DAILY_TOKEN_QUOTA:-0}
+  TENANT_REQUESTS_PER_MINUTE: ${TENANT_REQUESTS_PER_MINUTE:-0}
+  # How many model requests one organization's people may have running at once, every replica together (0 = no limit).
+  TENANT_MAX_CONCURRENT_REQUESTS: ${TENANT_MAX_CONCURRENT_REQUESTS:-0}
+  TENANT_QUOTAS: '${TENANT_QUOTAS:-{}}'
+  # How long an approval thread can still be replayed (history, rewind) after its last activity, and how the
+  # expiry runs (docs/hitl_time_travel.md). The job relay gets the same values from docker-compose.messaging.yml.
+  HITL_TIME_TRAVEL_DAYS: ${HITL_TIME_TRAVEL_DAYS:-7}
+  HITL_PURGE_EVERY_SECONDS: ${HITL_PURGE_EVERY_SECONDS:-600}
+  HITL_PURGE_BATCH: ${HITL_PURGE_BATCH:-100}
+  HITL_LEDGER_RETENTION_DAYS: ${HITL_LEDGER_RETENTION_DAYS:-0}
+
+x-api-service: &api-service
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.agent
+  # One image for both replicas, so the build runs once.
+  image: ai-engineer-api-local:${API_IMAGE_TAG:-latest}
+  restart: unless-stopped
+  # How long `docker stop` (a deploy, a restart) waits after SIGTERM before SIGKILL. uvicorn lets the streams already running
+  # finish for up to --timeout-graceful-shutdown (90 s, docker/Dockerfile.agent) and then cancels them so their cleanup runs;
+  # this must be longer, or Docker kills the process first and none of that happens. It must also stay well under
+  # WAIT_TIMEOUT in scripts/release.py, which waits for the replacement to be healthy. tests/unit/test_gateway_config.py checks both.
+  stop_grace_period: 105s
+  depends_on:
+    app-init:
+      condition: service_completed_successfully
+    redis:
+      condition: service_healthy
+    redis-state:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+    mlflow:
+      condition: service_healthy
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  # Internal only: no host port, so the gateway cannot be bypassed.
+  expose:
+    - "8001"
+  healthcheck:
+    # /livez touches no dependency (see src/ai_engineer_lab/api/routes.py); /health calls MLflow,
+    # whose client retries for minutes when it is down.
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8001/livez')
+    interval: 10s
+    timeout: 5s
+    retries: 12
+
+services:
+  redis:
+    # The response cache (REDIS_URL). It evicts the least recently used key when full, which is right for a cache and why
+    # nothing that must not be forgotten lives here (see redis-state).
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    volumes:
+      - redis_data:/data
+    ports:
+      # Loopback only: host tools can connect, other machines cannot.
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test:
+        - CMD
+        - redis-cli
+        - ping
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis-state:
+    # The limiter's counters (REDIS_STATE_URL): budgets, quotas, and which requests are running. Unlike the cache above it
+    # never evicts: when it is full a write fails (the limiter fails open and logs it, and RedisMemoryNearLimit warns long
+    # before), where an evicting Redis would quietly forget a person's spend and let them start the day again. It is small
+    # because a counter is a few bytes and expires after two days. Not published on the host: `docker compose exec
+    # redis-state redis-cli` reaches it.
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_state_data:/data
+    healthcheck:
+      test:
+        - CMD
+        - redis-cli
+        - ping
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  postgres:
+    # PostgreSQL 16 with the pgvector extension binaries preinstalled. It is
+    # still PostgreSQL, so the existing PG16 data volume remains compatible.
+    image: pgvector/pgvector:0.8.6-pg16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - mlflow_postgres_data:/var/lib/postgresql/data
+    ports:
+      # Publish on the host port from .env. Using 5433 avoids colliding with
+      # the earlier WSL-native PostgreSQL instance; containers still use 5432.
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  mlflow:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.mlflow
+      args:
+        MLFLOW_IMAGE: ghcr.io/mlflow/mlflow:${MLFLOW_VERSION:-v3.17.0}
+    image: ai-engineer-mlflow-local:${MLFLOW_VERSION:-v3.17.0}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # These values are consumed inside the container. The database host is
+      # the Compose service name, not localhost.
+      MLFLOW_CRYPTO_KEK_PASSPHRASE: ${MLFLOW_CRYPTO_KEK_PASSPHRASE:?Set MLFLOW_CRYPTO_KEK_PASSPHRASE in .env}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-mlflow_langgraph}
+      POSTGRES_USER: ${POSTGRES_USER:-ai_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+      # MLflow AI Gateway - local Ollama
+      MLFLOW_GATEWAY_API_BASE_ALLOW_PRIVATE_IPS: "true"
+      MLFLOW_GATEWAY_API_BASE_ALLOWED_SCHEMES: "http,https"
+    command: ["python", "/opt/mlflow_entrypoint.py"]
+    ports:
+      # Loopback only: this server has no authentication and hosts the model
+      # gateway, so it must not be reachable around the API gateway.
+      - "127.0.0.1:${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - mlflow_artifacts:/mlartifacts
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:5000/health')
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  app-init:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.agent
+    image: ai-engineer-api-local:${API_IMAGE_TAG:-latest}
+    restart: "no"
+    command: ["python", "-m", "ai_engineer_lab.services.bootstrap", "all"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    environment:
+      <<: *api-environment
+      QA_DATASET_SYNC_TARGETS: '${QA_DATASET_SYNC_TARGETS:-[]}'
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:1b}
+      # The models created in the MLflow AI Gateway are LLM_GATEWAY_ENDPOINTS (docs/llm_gateway.md), which every container has.
+      # Provider keys an entry's secret_env can name. Only this step receives them; the API replicas never do. The usual
+      # providers are listed, so adding a model to one of them is an edit to .env alone. A provider that needs a variable that is
+      # not here: add one line here and name it in secret_env.
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      COHERE_API_KEY: ${COHERE_API_KEY:-}
+      TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      XAI_API_KEY: ${XAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    healthcheck:
+      disable: true
+
+  ui:
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
+      args:
+        API_BASE_URL: http://apisix:9080
+        NEXT_PUBLIC_SUPPORT_URL: ${SUPPORT_URL:-}
+        NEXT_PUBLIC_PRIVACY_URL: ${PRIVACY_URL:-}
+        NEXT_PUBLIC_TERMS_URL: ${TERMS_URL:-}
+        NEXT_PUBLIC_STATUS_URL: ${STATUS_URL:-}
+        NEXT_PUBLIC_MLFLOW_URL: ${MLFLOW_CONSOLE_URL:-}
+        NEXT_PUBLIC_GRAFANA_URL: ${GRAFANA_CONSOLE_URL:-}
+        NEXT_PUBLIC_ALERTMANAGER_URL: ${ALERTMANAGER_CONSOLE_URL:-}
+        NEXT_PUBLIC_RABBITMQ_URL: ${RABBITMQ_CONSOLE_URL:-}
+        NEXT_PUBLIC_SEAWEEDFS_URL: ${SEAWEEDFS_CONSOLE_URL:-}
+        NEXT_PUBLIC_SENTRY_DSN: ${NEXT_PUBLIC_SENTRY_DSN:-}
+    image: ai-engineer-frontend-local:${FRONTEND_IMAGE_TAG:-latest}
+    restart: unless-stopped
+    environment:
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-}
+      SENTRY_RELEASE: ${SENTRY_RELEASE:-}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.0}
+    depends_on:
+      apisix:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${UI_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:3000/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  api:
+    <<: *api-service
+    environment:
+      <<: *api-environment
+      API_INSTANCE_NAME: api
+
+  api-2:
+    <<: *api-service
+    environment:
+      <<: *api-environment
+      API_INSTANCE_NAME: api-2
+
+  apisix:
+    # File-driven standalone mode: no etcd and no Admin API. Routes live in
+    # docker/apisix/apisix.yaml and hot-reload when the file changes.
+    image: apache/apisix:${APISIX_VERSION:-3.19.0-debian}
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
+    volumes:
+      - ./apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    ports:
+      # The only published application port. It matches AUTH_API_URL and the
+      # WorkOS redirect URI, so those do not change.
+      - "127.0.0.1:${GATEWAY_PORT:-8000}:9080"
+      # Prometheus metrics, loopback only.
+      - "127.0.0.1:${APISIX_METRICS_PORT:-9091}:9091"
+    healthcheck:
+      # Bash TCP probe: the image does not need curl for this.
+      test:
+        - CMD
+        - bash
+        - -c
+        - exec 3<>/dev/tcp/127.0.0.1/9080
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  redis_data:
+  redis_state_data:
+  mlflow_postgres_data:
+  mlflow_artifacts:

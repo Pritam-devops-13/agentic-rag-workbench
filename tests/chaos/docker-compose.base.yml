@@ -1,0 +1,104 @@
+# The least of the main stack that the messaging overlay needs, so that the *real* overlay
+# (docker/docker-compose.messaging.yml) runs unmodified against it:
+#
+#   docker compose -p ai-lab-chaos -f tests/chaos/docker-compose.base.yml \
+#     -f docker/docker-compose.messaging.yml -f tests/chaos/docker-compose.chaos.yml up -d --wait
+#
+# A separate Compose project, with its own network, volumes and loopback ports, and an image tag of its own
+# (JOBS_IMAGE), so it can run next to the real stack and never touches its data or its images. MLflow shares the
+# application database, as it does in production, which also proves that MLflow's tables and ours coexist.
+name: ai-lab-chaos
+
+x-api: &api
+  image: "${JOBS_IMAGE:?build the image first (docker build -f docker/Dockerfile.agent -t ai-engineer-chaos:test .)}"
+  pull_policy: never
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+    mlflow:
+      condition: service_healthy
+  healthcheck:
+    test:
+      - CMD
+      - python
+      - -c
+      - import urllib.request; urllib.request.urlopen('http://localhost:8001/livez')
+    interval: 5s
+    timeout: 5s
+    retries: 12
+
+x-api-environment: &api-environment
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:-chaos}
+  POSTGRES_USER: ${POSTGRES_USER:-chaos}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the test}
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  MLFLOW_ENABLE_ASYNC_TRACE_LOGGING: "false"
+  AUTH_ENABLED: "false"
+  ENVIRONMENT: local
+  JOBS_ENABLE_TEST_HANDLERS: "true"
+  # The same pass-through as docker/docker-compose.mlflow.yml, so a test can shorten the time-travel window.
+  GUARDRAILS_MODE: ${GUARDRAILS_MODE:-enforce}
+  GUARDRAILS_OUTPUT_PII: ${GUARDRAILS_OUTPUT_PII:-redact}
+  HITL_TIME_TRAVEL_DAYS: ${HITL_TIME_TRAVEL_DAYS:-7}
+  HITL_PURGE_EVERY_SECONDS: ${HITL_PURGE_EVERY_SECONDS:-600}
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.6-pg16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chaos}
+      POSTGRES_USER: ${POSTGRES_USER:-chaos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the test}
+    ports:
+      - "127.0.0.1:${CHAOS_POSTGRES_PORT:-26433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  mlflow:
+    image: ai-engineer-mlflow-local:${MLFLOW_VERSION:-v3.16.0}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-chaos}
+      POSTGRES_USER: ${POSTGRES_USER:-chaos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set by the test}
+    command:
+      - sh
+      - -c
+      - |
+        BACKEND_URI="postgresql://$${POSTGRES_USER}:$$(python -c 'import os; from urllib.parse import quote_plus; print(quote_plus(os.environ["POSTGRES_PASSWORD"]))')@$${POSTGRES_HOST}:$${POSTGRES_PORT}/$${POSTGRES_DB}"
+        exec mlflow server --host 0.0.0.0 --port 5000 --enable-workspaces \
+          --backend-store-uri "$${BACKEND_URI}" --default-artifact-root "mlflow-artifacts:/" \
+          --artifacts-destination /mlartifacts --serve-artifacts \
+          --allowed-hosts "mlflow,mlflow:*,localhost,localhost:*"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  api:
+    <<: *api
+    environment:
+      <<: *api-environment
+      API_INSTANCE_NAME: api
+    ports:
+      - "127.0.0.1:${CHAOS_API_PORT:-28001}:8001"
+
+  api-2:
+    <<: *api
+    environment:
+      <<: *api-environment
+      API_INSTANCE_NAME: api-2

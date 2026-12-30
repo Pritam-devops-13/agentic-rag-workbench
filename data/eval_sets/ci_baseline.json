@@ -1,0 +1,43 @@
+[
+  {
+    "inputs": {"question": "What is MLflow?"},
+    "outputs": "MLflow is an open-source platform for managing the machine learning lifecycle, including experiment tracking, model packaging, and deployment.",
+    "expectations": {"expected_response": "MLflow is an open-source platform for managing the ML lifecycle."}
+  },
+  {
+    "inputs": {"question": "What is LangGraph?"},
+    "outputs": "LangGraph is a library for building stateful, multi-step applications with large language models, using a graph of nodes and edges.",
+    "expectations": {"expected_response": "LangGraph is a library for building stateful, multi-step LLM agents."}
+  },
+  {
+    "inputs": {"question": "What is a vector store?"},
+    
+    "outputs": "A vector store is a database that indexes embeddings so that similar pieces of text can be retrieved efficiently via nearest-neighbor search.",
+    "expectations": {"expected_response": "A vector store indexes embeddings for similarity search."}
+  },
+  {
+    "inputs": {"question": "What is RAG?"},
+    "outputs": "Retrieval-Augmented Generation retrieves relevant documents and provides them as context to a language model before it generates a response.",
+    "expectations": {"expected_response": "RAG retrieves relevant context and feeds it to an LLM before generation."}
+  },
+  {
+    "inputs": {"question": "What is a checkpoint in LangGraph?"},
+    "outputs": "A checkpoint is a durable, saved snapshot of a graph's state that allows execution to be paused and resumed later, for example after a human-in-the-loop interrupt.",
+    "expectations": {"expected_response": "A checkpoint is a saved snapshot of an agent's state that can be resumed later."}
+  },
+  {
+    "inputs": {"question": "What is prompt caching?"},
+    "outputs": "Prompt caching lets a model provider reuse computation for a repeated prefix of a prompt, reducing latency and cost for requests that share the same stable prefix.",
+    "expectations": {"expected_response": "Prompt caching reuses computation for a repeated, stable prompt prefix."}
+  },
+  {
+    "inputs": {"question": "What is a circuit breaker?"},
+    "outputs": "A circuit breaker is a reliability pattern that stops calling a failing service after repeated failures, and later allows a single trial call to check if it has recovered.",
+    "expectations": {"expected_response": "A circuit breaker stops calling a failing service after repeated failures."}
+  },
+  {
+    "inputs": {"question": "What does p95 latency mean?"},
+    "outputs": "p95 latency is the value below which 95 percent of requests complete, so it captures how slow the tail of the distribution is.",
+    "expectations": {"expected_response": "p95 latency is the value below which 95 percent of requests complete."}
+  }
+]

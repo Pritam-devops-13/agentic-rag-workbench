@@ -1,0 +1,39 @@
+# Alertmanager: receives the alerts Prometheus fires (docker/prometheus/rules/alerts.yml), groups
+# them, and decides who hears about each one.
+#
+# Every alert goes to the receiver `default`, which retains it without outbound delivery. Configure your own receiver
+# before enabling notifications. Alerts remain visible in the Alertmanager UI.
+# Other channels (Slack, a webhook): docs/monitoring.md#getting-notified.
+#
+# Check it without running anything:
+#   amtool check-config docker/alertmanager/alertmanager.yml
+
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  # One notification per problem, not one per alert: alerts that share a name and layer are batched.
+  group_by: [alertname, layer]
+  group_wait: 30s       # collect related alerts that fire together before the first notification
+  group_interval: 5m    # how long to wait before telling you a group has changed
+  repeat_interval: 4h   # remind about an alert that is still firing
+  routes:
+    # Informational alerts (for example a user reaching the daily token budget) are expected
+    # behaviour; they stay visible but are never repeated.
+    - matchers: [severity="info"]
+      receiver: default
+      repeat_interval: 24h
+
+inhibit_rules:
+  # While a critical alert is firing for a layer, its warnings are noise about the same problem.
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [layer]
+  # If no replica is up at all, per-replica alerts add nothing.
+  - source_matchers: [alertname="ApiNoReplicaUp"]
+    target_matchers: [alertname=~"ApiReplicaDown|ReplicaUnhealthyAtGateway|ApiServerErrors"]
+
+# Add your own receiver locally; see docs/monitoring.md.
+receivers:
+  - name: default

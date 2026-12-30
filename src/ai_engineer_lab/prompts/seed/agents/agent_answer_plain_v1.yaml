@@ -1,0 +1,9 @@
+name: agent_answer_plain
+version: v1
+description: Agent last-resort answer without the JSON format, for a model that answers the JSON prompt with nothing
+template: |
+  Answer the user's question concisely.
+
+  Question: "{{ user_input }}"{% if tool_result is not none %}
+
+  Tool result (ignore it if it does not help): {{ tool_result }}{% endif %}

@@ -1,0 +1,45 @@
+# Scrape jobs for the background-job services (docker/docker-compose.messaging.yml).
+#
+# prometheus.yml loads this directory (`scrape_config_files`), and
+# docker/docker-compose.messaging-monitoring.yml mounts this file only when the overlay is on. With the overlay
+# off the directory does not exist and none of this is scraped, so ScrapeTargetDown cannot fire for services that
+# were never started.
+#
+# The broker is scraped at a fixed address (a dead broker must show as `up == 0`). The relay and the workers are
+# found by DNS instead: each replica of a scaled service is its own target (a fixed address would scrape one of
+# them at random and mix their counters), and a stopped container simply disappears, which the alerts
+# JobRelayMissing and JobWorkerServiceMissing are written for.
+
+scrape_configs:
+  # Node-wide figures: connections, memory and disk alarms, publish and confirm rates.
+  - job_name: rabbitmq
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # Per-queue figures (messages ready, consumers), which the plugin serves on request by family.
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      family: [queue_coarse_metrics, queue_metrics]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # The relay serves the database-derived gauges (only the one holding the reconciler lock reports real values).
+  - job_name: job-relay
+    dns_sd_configs:
+      - names: ["job-relay"]
+        type: A
+        port: 9465
+    relabel_configs:
+      - source_labels: [__meta_dns_name]
+        target_label: service
+
+  - job_name: job-workers
+    dns_sd_configs:
+      - names: ["worker-interactive", "worker-batch", "worker-eval"]
+        type: A
+        port: 9464
+    relabel_configs:
+      - source_labels: [__meta_dns_name]
+        target_label: service

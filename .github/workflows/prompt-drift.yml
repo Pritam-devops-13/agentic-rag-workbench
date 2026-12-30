@@ -1,0 +1,97 @@
+name: Live Prompt and Model Evaluation
+
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: MLflow prompt name (default repository variable)
+        type: string
+      dataset:
+        description: Reviewed MLflow evaluation dataset (default repository variable)
+        type: string
+      workspace:
+        description: MLflow workspace (default repository variable)
+        type: string
+      version:
+        description: Candidate MLflow registry version (blank evaluates production)
+        type: string
+      model:
+        description: Candidate gateway endpoint (blank uses production model)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-prompt-drift
+  cancel-in-progress: false
+
+jobs:
+  live-evaluation:
+    # Manual runs are opt-in, and the schedule needs explicit configuration.
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.PROMPT_DRIFT_ENABLED == 'true')
+    runs-on: [self-hosted, linux, x64, production]
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        target: ${{ github.event_name == 'schedule' && fromJSON(vars.PROMPT_DRIFT_TARGETS || '[{}]') || fromJSON('[{}]') }}
+    env:
+      AI_LAB_ENV_FILE: /dev/null
+      MLFLOW_TRACKING_URI: ${{ vars.PROMPT_DRIFT_TRACKING_URI }}
+      MLFLOW_TRACKING_TOKEN: ${{ secrets.MLFLOW_TRACKING_TOKEN }}
+      MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_TRACKING_USERNAME }}
+      MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_TRACKING_PASSWORD }}
+      LLM_BASE_URL: ${{ vars.PROMPT_DRIFT_LLM_BASE_URL }}
+      LLM_API_KEY: ${{ secrets.PROMPT_DRIFT_LLM_API_KEY || 'mlflow-gateway' }}
+      LLM_MODEL: ${{ vars.PROMPT_DRIFT_PRODUCTION_MODEL }}
+      LLM_GATEWAY_WORKSPACE: ${{ vars.PROMPT_DRIFT_GATEWAY_WORKSPACE || 'default' }}
+      PROMPT_DRIFT_JUDGE_MODEL: ${{ vars.PROMPT_DRIFT_JUDGE_MODEL }}
+      PROMPT_DRIFT_MIN_SCORE: ${{ vars.PROMPT_DRIFT_MIN_SCORE || '0.6' }}
+      PROMPT_DRIFT_MAX_DROP: ${{ vars.PROMPT_DRIFT_MAX_DROP || '0.05' }}
+      PROMPT_DRIFT_MIN_CASES: ${{ vars.PROMPT_DRIFT_MIN_CASES || '5' }}
+      PROMPT_DRIFT_MAX_CASES: ${{ vars.PROMPT_DRIFT_MAX_CASES || '100' }}
+      MLFLOW_WORKSPACE: ${{ inputs.workspace || matrix.target.workspace || vars.PROMPT_DRIFT_WORKSPACE || 'default' }}
+      DRIFT_PROMPT: ${{ inputs.prompt || matrix.target.prompt || vars.PROMPT_DRIFT_PROMPT || 'qa' }}
+      DRIFT_DATASET: ${{ inputs.dataset || matrix.target.dataset || vars.PROMPT_DRIFT_DATASET || 'qa-v3' }}
+      DRIFT_VERSION: ${{ inputs.version }}
+      DRIFT_MODEL: ${{ inputs.model }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.9"
+          enable-cache: true
+      - name: Install locked dependencies
+        id: install
+        run: uv sync --frozen
+      - name: Validate live configuration
+        id: config
+        run: |
+          : "${MLFLOW_TRACKING_URI:?Configure PROMPT_DRIFT_TRACKING_URI}"
+          : "${LLM_BASE_URL:?Configure PROMPT_DRIFT_LLM_BASE_URL}"
+          : "${LLM_MODEL:?Configure PROMPT_DRIFT_PRODUCTION_MODEL}"
+          : "${PROMPT_DRIFT_JUDGE_MODEL:?Configure PROMPT_DRIFT_JUDGE_MODEL}"
+      - name: Evaluate live prompt and model
+        run: |
+          args=(--prompt "$DRIFT_PROMPT" --dataset "$DRIFT_DATASET" --workspace "$MLFLOW_WORKSPACE")
+          if [ -n "$DRIFT_VERSION" ]; then args+=(--version "$DRIFT_VERSION"); fi
+          if [ -n "$DRIFT_MODEL" ]; then args+=(--model "$DRIFT_MODEL"); fi
+          uv run python scripts/prompt_drift.py "${args[@]}"
+      - name: Keep evaluation summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prompt-drift-summary-${{ strategy.job-index }}
+          path: reports/prompt_drift.json
+          if-no-files-found: ignore
+      - name: Refresh the production failure review queue
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.config.outcome == 'success' && github.event_name == 'schedule' && matrix.target.trace_experiment != '' }}
+        env:
+          TRACE_EXPERIMENT: ${{ matrix.target.trace_experiment }}
+          LLM_MODEL: ${{ vars.PROMPT_DRIFT_JUDGE_MODEL }}
+        run: |
+          uv run python scripts/sync_eval_dataset.py traces --experiment "$TRACE_EXPERIMENT" --max-results 20

@@ -1,0 +1,9 @@
+name: summarize
+description: Summarize a block of text in a given style
+template: |
+  Summarize the following text in a {style} style.
+
+  Text:
+  {text}
+
+  Summary:

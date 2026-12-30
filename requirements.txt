@@ -1,0 +1,3 @@
+# Compatibility entry point. pyproject.toml is authoritative.
+# For exact versions use: uv sync --frozen --extra dev
+-e .
