@@ -290,8 +290,8 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.mlflow
       args:
-        MLFLOW_IMAGE: ghcr.io/mlflow/mlflow:${MLFLOW_VERSION:-v3.17.0}
-    image: ai-engineer-mlflow-local:${MLFLOW_VERSION:-v3.17.0}
+        MLFLOW_IMAGE: ghcr.io/mlflow/mlflow:${MLFLOW_VERSION:-v3.19.0}
+    image: ai-engineer-mlflow-local:${MLFLOW_VERSION:-v3.19.0}
     restart: unless-stopped
     depends_on:
       postgres:

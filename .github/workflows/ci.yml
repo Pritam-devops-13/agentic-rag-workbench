@@ -206,7 +206,7 @@ jobs:
             build_args: ""
           - component: mlflow
             dockerfile: docker/Dockerfile.mlflow
-            build_args: MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.17.0
+            build_args: MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.19.0
           - component: frontend
             dockerfile: frontend/Dockerfile
             build_args: |

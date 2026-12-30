@@ -1,5 +1,5 @@
 # Version is kept in step with the Python client in pyproject.toml / uv.lock.
-ARG MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.17.0
+ARG MLFLOW_IMAGE=ghcr.io/mlflow/mlflow:v3.19.0
 FROM ${MLFLOW_IMAGE}
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
