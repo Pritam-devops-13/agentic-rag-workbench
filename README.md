@@ -4,8 +4,6 @@ An authenticated local AI engineering workbench for running LangGraph agents, ev
 
 The repository targets local development. Optional overlays add background workers, original-file storage, and monitoring. It is not a production deployment template.
 
-> [!CAUTION]
-> The Git history contains a previously committed database backup with user/session records, encrypted gateway secrets, and traces. Do not publish this history until the remediation described in [Security](SECURITY.md) is complete. The file is removed from the current tree; history was not rewritten.
 
 ## Features
 
